@@ -1098,7 +1098,10 @@ async fn browser_downloads_only_a_browser_can_get_are_left_to_it() {
             "source": "capture",
         }))
         .await;
-    assert_eq!(reply["accepted"], true, "should capture cross-origin finalUrl: {reply}");
+    assert_eq!(
+        reply["accepted"], true,
+        "should capture cross-origin finalUrl: {reply}"
+    );
     let info3 = core
         .pending_capture(reply["downloadId"].as_str().unwrap())
         .unwrap();
@@ -1936,4 +1939,70 @@ async fn agents_and_scripts_control_prism_once_allowed() {
         core.control(json!({"type": "stats"})).await["statistics"]["total"]["files"],
         1
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_checks_identity_and_uses_the_new_browser_session() {
+    let server = TestServer::start(ServerConfig::default()).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let core = core_in(tmp.path()).await;
+    let size = 6u64 << 20;
+    let old = server.url(&format!(
+        "/file/same.bin?size={size}&seed=21&throttle=524288"
+    ));
+    let id = core
+        .add_items(
+            vec![NewItem {
+                url: old.clone(),
+                file_name: Some("same.bin".into()),
+                cookies: Some("id=stale".into()),
+                ..Default::default()
+            }],
+            StartMode::Now,
+        )
+        .unwrap()[0]
+        .id
+        .clone();
+    wait_downloaded(&core, &id, 256 * 1024).await;
+    core.pause_items(std::slice::from_ref(&id));
+    let paused = wait_paused(&core, &id).await;
+    for (wrong, reason) in [
+        (format!("/file/same.bin?size={size}&seed=22"), "ETag"),
+        ("/file/same.bin?size=999&seed=21".into(), "size"),
+    ] {
+        let err = core
+            .refresh_address(&id, Some(server.url(&wrong)))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(core.item(&id).unwrap(), paused);
+    }
+    core.wait_for_address(&id, true).unwrap();
+    assert!(!core.refresh_address(&id, None).await.unwrap());
+    let fresh = server.url(&format!("/file/same.bin?size={size}&seed=21&token=hidden"));
+    let page = server.url("/page");
+    let response=core.handle(serde_json::json!({"id":"fresh","type":"download","url":fresh,"filename":"same.bin",
+        "method":"GET","cookies":"id=new","referrer":page,"userAgent":"FreshBrowser/1.0","source":"capture"})).await;
+    assert_eq!(response["accepted"], true);
+    let mut rx = core.subscribe();
+    server.reset_stats();
+    assert!(core.refresh_address(&id, None).await.unwrap());
+    let path = wait_completed(&mut rx, &id).await;
+    assert_eq!(sha256_file(&path), expected_sha256(21, size));
+    assert!(
+        server
+            .stats()
+            .requests
+            .iter()
+            .any(|r| r.cookie.as_deref() == Some("id=new")
+                && r.user_agent.as_deref() == Some("FreshBrowser/1.0")
+                && r.referer.as_deref() == Some(&page)
+                && r.if_range.is_some())
+    );
+    let log = core.item_details(&id).unwrap().http_log.join(" ");
+    assert!(
+        log.contains("206") && !log.contains("hidden") && !log.contains("id=new"),
+        "{log}"
+    );
+    core.shutdown().await;
 }

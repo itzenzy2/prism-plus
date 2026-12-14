@@ -501,6 +501,29 @@ pub async fn update_item(
 }
 
 #[tauri::command]
+pub async fn torrent_options(
+    core: State<'_, Core>,
+    id: String,
+    change: Option<(prism_core::manager::TorrentOptions, Vec<usize>)>,
+) -> CmdResult<serde_json::Value> {
+    core.torrent_options(&id, change).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn wait_for_address(core: State<'_, Core>, id: String, enable: bool) -> CmdResult<()> {
+    core.wait_for_address(&id, enable).map_err(err)
+}
+
+#[tauri::command]
+pub async fn refresh_address(
+    core: State<'_, Core>,
+    id: String,
+    url: Option<String>,
+) -> CmdResult<bool> {
+    core.refresh_address(&id, url).await.map_err(err)
+}
+
+#[tauri::command]
 pub async fn item_details(core: State<'_, Core>, id: String) -> CmdResult<Option<ItemDetails>> {
     Ok(core.item_details(&id))
 }
@@ -724,6 +747,11 @@ pub async fn stop_queue(core: State<'_, Core>, id: String) -> CmdResult<()> {
 #[tauri::command]
 pub async fn next_schedule_runs(core: State<'_, Core>) -> CmdResult<Vec<(String, Option<String>)>> {
     Ok(core.next_schedule_runs())
+}
+
+#[tauri::command]
+pub async fn when_done(core: State<'_, Core>, change: Option<PostAction>) -> CmdResult<PostAction> {
+    core.when_done(change).map_err(err)
 }
 
 #[tauri::command]
@@ -1074,5 +1102,7 @@ pub async fn clipboard_write(text: String) -> CmdResult<()> {
 
 #[tauri::command]
 pub async fn data_dir(app: AppHandle) -> CmdResult<PathBuf> {
-    Ok(crate::packaged::shown_data_dir(app.state::<Core>().data_dir()))
+    Ok(crate::packaged::shown_data_dir(
+        app.state::<Core>().data_dir(),
+    ))
 }

@@ -306,6 +306,9 @@ pub struct Connection {
     /// Trackers added to every torrent next to its own (#175), as the user typed them; see
     /// [`Connection::extra_trackers`].
     pub torrent_trackers: Vec<String>,
+    pub torrent_upload_bps: u64,
+    pub torrent_seed_percent: u32,
+    pub torrent_sequential: bool,
 }
 
 impl Connection {
@@ -334,6 +337,9 @@ impl Default for Connection {
             http_version: HttpVersion::Auto,
             max_connections_per_host: 0,
             torrent_trackers: Vec::new(),
+            torrent_upload_bps: 0,
+            torrent_seed_percent: 0,
+            torrent_sequential: false,
         }
     }
 }

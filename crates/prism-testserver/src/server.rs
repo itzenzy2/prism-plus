@@ -431,6 +431,9 @@ fn redirect_route(state: &State, rest: &str, query: &HashMap<String, String>) ->
     };
     let mut r = Response::new(empty());
     *r.status_mut() = code;
+    if query.contains_key("rotate_cookie") {
+        r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_static("sid=rotated; Path=/; HttpOnly"));
+    }
     r.headers_mut().insert(
         header::LOCATION,
         HeaderValue::from_str(&location).unwrap_or(HeaderValue::from_static("/")),

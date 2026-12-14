@@ -348,8 +348,10 @@ pub fn convert_args(
 }
 
 /// Convert into `out` (through a temp file next to it); returns where the result went.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn convert(
     ffmpeg: &Path,
+    faststart: bool,
     info: &MediaInfo,
     target: Target,
     quality: Quality,
@@ -359,6 +361,7 @@ pub(crate) async fn convert(
 ) -> Result<std::path::PathBuf> {
     let tmp = temp_output(out);
     let mut args = convert_args(info, target, quality, &tmp)?;
+    crate::ffmpeg::apply_faststart(&mut args, faststart);
     if target == Target::Ogg
         && super::encoders(ffmpeg)
             .await

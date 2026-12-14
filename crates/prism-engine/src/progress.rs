@@ -168,6 +168,11 @@ impl Completed {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DownloadEvent {
+    /// Sanitized transfer diagnostics, without paths, query strings or credentials.
+    HttpLog {
+        /// Host, status and selected response metadata.
+        line: String,
+    },
     /// The first response arrived.
     Probed(ProbeInfo),
     /// Lifecycle state changed.

@@ -1590,6 +1590,9 @@ impl Core {
                     tracing::info!("the browser stopped waiting; the download is left to it");
                     return serde_json::json!({"ok": true, "accepted": false, "reason": "late"});
                 }
+                if is_get(&n) && !is_torrent_link(&n.url) && self.offer_refresh(&n) {
+                    return serde_json::json!({"ok":true,"accepted":true});
+                }
                 // A link to a .torrent file: "Add torrent" opens (with the dialog off, the torrent
                 // goes straight into the list) instead of downloading the .torrent file (#20).
                 if is_get(&n) && is_torrent_link(&n.url) {

@@ -32,6 +32,7 @@ pub struct ItemDetails {
     pub segments: Vec<SegmentInfo>,
     pub progress: Option<Progress>,
     pub speed_history: Vec<u64>,
+    pub http_log: Vec<String>,
     /// A running torrent's pieces and peers, shown in place of segments and connections.
     pub torrent: Option<TorrentDetails>,
 }
@@ -182,6 +183,7 @@ impl Job {
                     h.set_speed_limit(bps);
                 }
             }
+            // The torrent loop reads live limits from the item every 500 ms.
             Job::Torrent(_) => {}
         }
     }
@@ -365,6 +367,7 @@ pub(crate) fn engine_config(s: &Settings) -> EngineConfig {
 pub(crate) fn video_options(s: &Settings) -> VideoOptions {
     let path = |p: &str| (!p.trim().is_empty()).then(|| PathBuf::from(p.trim()));
     VideoOptions {
+        mp4_faststart: s.video.mp4_faststart,
         ytdlp_path: path(&s.video.ytdlp_path),
         ffmpeg_path: path(&s.video.ffmpeg_path),
         cookies_from_browser: (!s.video.cookies_from_browser.is_empty())
@@ -658,7 +661,17 @@ fn build_request(item: &DownloadItem, settings: &Settings) -> Result<DownloadReq
     req.connections = item.connections.max(1);
     req.speed_limit = item.speed_limit;
     req.proxy = Some(proxy_for(settings, &req.url));
-    req.http = http_preference(settings);
+    req.http = if item
+        .request
+        .as_ref()
+        .and_then(|r| r.get("autoHttp"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        HttpPreference::Auto
+    } else {
+        http_preference(settings)
+    };
     req.max_retries = Some(settings.downloads.max_retries);
     req.use_server_timestamp = settings.downloads.use_server_timestamp;
     if let Some(c) = item.checksum.as_deref().and_then(parse_checksum) {
@@ -721,9 +734,30 @@ fn spawn_engine(core: &Core, item: &DownloadItem, media: bool) -> Result<Job> {
     let mut events = handle.events();
     let core2 = core.clone();
     let id = item.id.clone();
-    let job2 = job.clone();
+    let job2 = Arc::downgrade(&job);
     tokio::spawn(async move {
-        while let Ok(ev) = events.recv().await {
+        loop {
+            let ev = match events.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            };
+            if let DownloadEvent::HttpLog { line } = ev {
+                let mut state = core2.0.state.lock();
+                if !state.items.contains_key(&id) {
+                    continue;
+                }
+                let log = state.http_logs.entry(id.clone()).or_default();
+                if log.len() >= 100 {
+                    log.pop_front();
+                }
+                log.push_back(format!(
+                    "{} {line}",
+                    chrono::Local::now().format("%H:%M:%S")
+                ));
+                continue;
+            }
+            let Some(job2) = job2.upgrade() else { break };
             match ev {
                 DownloadEvent::Probed(p) => {
                     core2.with_item(&id, |i| {
@@ -1703,6 +1737,11 @@ impl TorrentJob {
                     prism_torrent::TorrentState::Initializing => {
                         "Checking existing data".to_string()
                     }
+                    prism_torrent::TorrentState::Seeding => format!(
+                        "Seeding {:.2}x, {} KiB/s up",
+                        p.uploaded as f64 / p.total.max(1) as f64,
+                        p.upload_speed / 1024
+                    ),
                     _ => format!("{} peers", p.peers),
                 }),
                 fraction: None,
@@ -1760,8 +1799,34 @@ impl TorrentJob {
         *self.hash.lock() = Some(hash.clone());
         let started = Instant::now();
         let mut stall = prism_torrent::StallWatch::new(started);
+        let mut uploaded = spec.get("uploaded").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mut previous = 0;
         loop {
-            if let Some(p) = engine.progress(&hash) {
+            if let Some(mut p) = engine.progress(&hash) {
+                uploaded = uploaded.saturating_add(if p.uploaded >= previous {
+                    p.uploaded - previous
+                } else {
+                    p.uploaded
+                });
+                previous = p.uploaded;
+                p.uploaded = uploaded;
+                let (down, opts) = {
+                    let mut state = core.0.state.lock();
+                    let Some(current) = state.items.get(&item.id) else {
+                        return Ok(None);
+                    };
+                    let opts = super::TorrentOptions::for_item(current, &state.settings);
+                    let down = current.speed_limit;
+                    if let Some(r) = state
+                        .items
+                        .get_mut(&item.id)
+                        .and_then(|i| i.request.as_mut())
+                    {
+                        r["uploaded"] = serde_json::json!(uploaded);
+                    }
+                    (down, opts)
+                };
+                engine.configure(&hash, down, opts.upload_bps, opts.sequential);
                 // The torrent's name is the sender's: as the item's file name it must be one
                 // name, not a path (GHSA-p4jr-mgjh-7vfr).
                 if let Some(name) = p.name.as_deref().map(super::sanitize_name)
@@ -1769,14 +1834,14 @@ impl TorrentJob {
                 {
                     core.with_item(&item.id, |i| i.file_name = name.clone());
                 }
-                if p.finished {
+                if p.finished && !opts.seed(uploaded, p.total) {
                     let path = match engine.meta(&hash) {
                         Some(meta) => prism_torrent::content_path(&item.save_dir, &meta),
                         None => item.save_dir.join(super::sanitize_name(
                             p.name.as_deref().unwrap_or(&item.file_name),
                         )),
                     };
-                    // Personal use: stop seeding once complete. The torrent leaves the session
+                    // The ratio target was met or seeding is disabled. Leave the session
                     // (its files stay): only pausing it kept the files open, and the session
                     // loaded it again at the next start and brought deleted files back (#82).
                     if engine.remove(&hash, false).await.is_err() {

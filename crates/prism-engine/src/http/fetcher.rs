@@ -264,6 +264,38 @@ impl HttpFetcher {
                     .await
                     .map_err(map_send_error)?
             };
+            if let Some(job) = self.ctx.spec.job.upgrade() {
+                let mut line = format!(
+                    "{method} {} {:?} {}",
+                    resp.url().host_str().unwrap_or("-"),
+                    resp.version(),
+                    resp.status().as_u16()
+                );
+                if let Some((start, _)) = range {
+                    line.push_str(&format!(" from {start}"));
+                }
+                for key in [
+                    "content-range",
+                    "content-length",
+                    "accept-ranges",
+                    "retry-after",
+                    "content-type",
+                ] {
+                    if let Some(value) = resp.headers().get(key).and_then(|v| v.to_str().ok()) {
+                        line.push_str(&format!(
+                            "  {key}: {}",
+                            value
+                                .split(';')
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .take(80)
+                                .collect::<String>()
+                        ));
+                    }
+                }
+                job.emit(crate::DownloadEvent::HttpLog { line });
+            }
             if own_site
                 && resp.status() == StatusCode::UNAUTHORIZED
                 && rounds < 2

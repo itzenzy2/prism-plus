@@ -47,7 +47,8 @@ impl RemoteFile {
         if !matches!(req.url.scheme(), "http" | "https") || req.method != HttpMethod::Get {
             return Err(EngineError::RangeNotSupported);
         }
-        let ctx = super::download::build_ctx(engine, req, req.url.clone(), None)?;
+        let ctx =
+            super::download::build_ctx(engine, req, req.url.clone(), None, Default::default())?;
         ctx.set_validators(Validators {
             ranged: true,
             ..Default::default()

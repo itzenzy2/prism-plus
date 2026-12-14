@@ -1,3 +1,4 @@
+import { initialView, listValue, saveListValue } from "./listSession";
 // Application state (zustand). Items and live progress are kept in separate maps so
 // the 4 Hz progress stream only re-renders the rows that changed.
 
@@ -78,7 +79,7 @@ export const useApp = create<AppState>((set, get) => ({
   view: { kind: "all" },
   selection: [],
   anchor: null,
-  search: "",
+  search: listValue("search"),
   sort: { key: "added", dir: -1 },
   postAction: null,
   missing: {},
@@ -107,17 +108,18 @@ export const useApp = create<AppState>((set, get) => ({
       settings: boot.settings,
       grabberProjects: boot.grabberProjects,
       // The list it opens on (#213); the compact view has no sidebar to leave it.
-      ...(boot.settings.appearance.startView === "unfinished" && !boot.settings.appearance.compactView
-        ? { view: { kind: "status" as const, id: "unfinished" as const } }
-        : {}),
+      view: initialView(boot),
     });
     applyAppearance(boot.settings);
     await onCoreEvent(handleEvent);
   },
 
-  setView: (view) => set({ view, selection: [], anchor: null }),
+  setView: (view) => {
+    saveListValue("view", JSON.stringify(view));
+    set({ view, selection: [], anchor: null });
+  },
   select: (ids, anchor) => set({ selection: ids, anchor: anchor === undefined ? get().anchor : anchor }),
-  setSearch: (search) => set({ search }),
+  setSearch: (search) => { saveListValue("search",search); set({ search }); },
   setSort: (key) => {
     const cur = get().sort;
     set({ sort: { key, dir: cur.key === key ? (cur.dir === 1 ? -1 : 1) : key === "name" ? 1 : -1 } });

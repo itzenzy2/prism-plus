@@ -416,6 +416,21 @@ impl TorrentEngine {
         self.session.get(TorrentIdOrHash::Hash(id))
     }
 
+    pub fn configure(&self, hash: &str, down: u64, up: u64, sequential: bool) {
+        let nz = |v: u64| NonZeroU32::new(v.min(u32::MAX as u64) as u32);
+        if let Some(live) = self.handle(hash).and_then(|h| h.live()) {
+            live.configure_transfer(nz(down), nz(up), sequential);
+        }
+    }
+
+    pub async fn select_files(&self, hash: &str, files: &[usize]) -> Result<()> {
+        anyhow::ensure!(!files.is_empty(), "Select at least one file");
+        let h = self.handle(hash).context("Torrent is no longer loaded")?;
+        self.session
+            .update_only_files(&h, &files.iter().copied().collect())
+            .await
+    }
+
     pub fn is_managed(&self, info_hash: &str) -> bool {
         self.handle(info_hash).is_some()
     }

@@ -358,3 +358,29 @@ async fn the_piece_map_shows_the_pieces_on_disk() {
     assert!(engine.pieces("0123", 10).is_none());
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn changing_files_after_add_recalculates_the_selected_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("Downloads");
+    let source = TorrentSource::File(torrent(
+        "show",
+        &[
+            (&["first.bin"], contents(1, 3 * PIECE)),
+            (&["second.bin"], contents(2, 2 * PIECE)),
+        ],
+    ));
+    let engine = TorrentEngine::start_offline(dir.path().join("default"))
+        .await
+        .unwrap();
+    let (_, hash) = added(&engine, &source, &out).await;
+    engine.configure(&hash, 16000, 8192, true);
+    assert!(engine.select_files(&hash, &[]).await.is_err());
+    assert!(engine.select_files(&hash, &[9]).await.is_err());
+    engine.select_files(&hash, &[1]).await.unwrap();
+    assert_eq!(engine.progress(&hash).unwrap().total, (2 * PIECE) as u64);
+    engine.pause(&hash).await.unwrap();
+    engine.select_files(&hash, &[0, 1]).await.unwrap();
+    assert_eq!(engine.progress(&hash).unwrap().total, (5 * PIECE) as u64);
+    engine.shutdown().await;
+}

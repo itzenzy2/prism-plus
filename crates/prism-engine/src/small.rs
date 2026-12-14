@@ -87,10 +87,15 @@ pub async fn fetch_small(
         tls: base_tls_config().map_err(|e| EngineError::Network {
             message: format!("TLS setup failed: {e}"),
         })?,
+        cookies: std::sync::Arc::new(crate::http::client::SessionCookies::new(
+            &req.url,
+            req.cookies.as_deref(),
+        )),
+        job: Default::default(),
         pool_max_idle: 1,
     };
     let client = build_client(&spec)?;
-    let headers = base_headers(&req.headers, req.cookies.as_deref(), req.referer.as_deref())?;
+    let headers = base_headers(&req.headers, None, req.referer.as_deref())?;
     let mut resp = client
         .get(req.url.clone())
         .headers(headers)

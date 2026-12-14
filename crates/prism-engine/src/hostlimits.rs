@@ -14,6 +14,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// A learned per-host connection limit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostLimit {
@@ -25,7 +32,7 @@ pub struct HostLimit {
 
 #[derive(Debug, Default)]
 struct Entry {
-    learned: Option<(usize, Instant)>,
+    learned: Option<(usize, Instant, u64)>,
     active: usize,
     connected: usize,
 }
@@ -83,8 +90,8 @@ impl HostLimits {
         let ttl = self.ttl();
         let learned = e
             .learned
-            .filter(|(_, at)| at.elapsed() < ttl)
-            .map(|(n, _)| n);
+            .filter(|(_, at, _)| at.elapsed() < ttl)
+            .map(|(n, _, _)| n);
         match (learned, self.cap()) {
             (Some(a), Some(b)) => a.min(b),
             (Some(a), None) => a,
@@ -128,7 +135,8 @@ impl HostLimits {
     /// Records that `host` accepts at most `connections` simultaneous connections.
     pub(crate) fn record(&self, host: &str, connections: usize) {
         let mut g = self.lock();
-        g.entry(host.to_string()).or_default().learned = Some((connections.max(1), Instant::now()));
+        g.entry(host.to_string()).or_default().learned =
+            Some((connections.max(1), Instant::now(), epoch_secs()));
         drop(g);
         self.changed.notify_waiters();
     }
@@ -137,9 +145,41 @@ impl HostLimits {
     pub(crate) fn set(&self, host: &str, connections: Option<usize>) {
         let mut g = self.lock();
         g.entry(host.to_string()).or_default().learned =
-            connections.map(|c| (c.max(1), Instant::now()));
+            connections.map(|c| (c.max(1), Instant::now(), epoch_secs()));
         drop(g);
         self.changed.notify_waiters();
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<(String, u32, u64)> {
+        let ttl = self.ttl();
+        let mut rows: Vec<_> = self
+            .lock()
+            .iter()
+            .filter_map(|(host, entry)| {
+                let (n, at, learned) = entry.learned?;
+                let age = at.elapsed();
+                (age < ttl).then(|| (host.clone(), n as u32, learned))
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    pub(crate) fn restore(&self, rows: Vec<(String, u32, u64)>) {
+        let now = epoch_secs();
+        let ttl = self.ttl();
+        let mut entries = self.lock();
+        for (host, n, learned) in rows {
+            if learned > now || n == 0 || host.is_empty() {
+                continue;
+            }
+            let age = Duration::from_secs(now - learned);
+            if age < ttl
+                && let Some(at) = Instant::now().checked_sub(age)
+            {
+                entries.entry(host).or_default().learned = Some((n as usize, at, learned));
+            }
+        }
     }
 
     /// All unexpired learned limits.
@@ -150,8 +190,8 @@ impl HostLimits {
             .iter()
             .filter_map(|(h, e)| {
                 e.learned
-                    .filter(|(_, at)| at.elapsed() < ttl)
-                    .map(|(n, _)| HostLimit {
+                    .filter(|(_, at, _)| at.elapsed() < ttl)
+                    .map(|(n, _, _)| HostLimit {
                         host: h.clone(),
                         connections: n as u32,
                     })
@@ -204,6 +244,19 @@ impl Drop for HostPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_preserves_expiry() {
+        let h = HostLimits::new(None, Duration::from_secs(60));
+        let now = epoch_secs();
+        h.restore(vec![
+            ("old".into(), 1, now - 61),
+            ("new".into(), 2, now - 30),
+        ]);
+        assert_eq!(h.limit("old"), None);
+        assert_eq!(h.limit("new"), Some(2));
+        assert!(h.snapshot()[0].2 <= now - 29);
+    }
 
     #[tokio::test]
     async fn caps_and_learned_limits() {

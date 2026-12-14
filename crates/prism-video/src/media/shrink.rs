@@ -521,6 +521,7 @@ impl Drop for PassLog {
 /// Make `info` smaller than `target` bytes into `out` (whose extension is the plan's).
 pub(crate) async fn shrink(
     ffmpeg: &Path,
+    faststart: bool,
     info: &MediaInfo,
     target: u64,
     out: &Path,
@@ -533,8 +534,18 @@ pub(crate) async fn shrink(
     }
     let tmp = temp_output(out);
     let res = match info.kind {
-        MediaKind::Video => shrink_video(ffmpeg, info, &plan, target, &tmp, progress, cancel).await,
-        MediaKind::Audio => shrink_audio(ffmpeg, info, &plan, target, &tmp, progress, cancel).await,
+        MediaKind::Video => {
+            shrink_video(
+                ffmpeg, faststart, info, &plan, target, &tmp, progress, cancel,
+            )
+            .await
+        }
+        MediaKind::Audio => {
+            shrink_audio(
+                ffmpeg, faststart, info, &plan, target, &tmp, progress, cancel,
+            )
+            .await
+        }
         MediaKind::Image => shrink_image(ffmpeg, info, &plan, target, &tmp, progress, cancel).await,
         MediaKind::Other => Err(VideoError::Media(MediaProblem::Unreadable)),
     };
@@ -555,8 +566,10 @@ fn rung_below(short: u32) -> Option<u32> {
     [720, 480, 360].into_iter().find(|r| *r < short)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn shrink_video(
     ffmpeg: &Path,
+    faststart: bool,
     info: &MediaInfo,
     plan: &ShrinkPlan,
     target: u64,
@@ -573,7 +586,8 @@ async fn shrink_video(
     let pass1 = video_args(info, &plan, 1, video, &log.0, tmp);
     run_mapped(ffmpeg, &pass1, Some(d), (0.0, 0.3), false, progress, cancel).await?;
     for attempt in 0..3 {
-        let pass2 = video_args(info, &plan, 2, video, &log.0, tmp);
+        let mut pass2 = video_args(info, &plan, 2, video, &log.0, tmp);
+        crate::ffmpeg::apply_faststart(&mut pass2, faststart);
         run_mapped(
             ffmpeg,
             &pass2,
@@ -617,8 +631,10 @@ async fn shrink_video(
     Err(VideoError::Media(MediaProblem::OverTarget))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn shrink_audio(
     ffmpeg: &Path,
+    faststart: bool,
     info: &MediaInfo,
     plan: &ShrinkPlan,
     target: u64,
@@ -628,7 +644,8 @@ async fn shrink_audio(
 ) -> Result<u64> {
     let mut k = plan.audio_kbps.unwrap_or(64);
     for attempt in 0..2 {
-        let args = audio_args(info, &plan.ext, k, tmp);
+        let mut args = audio_args(info, &plan.ext, k, tmp);
+        crate::ffmpeg::apply_faststart(&mut args, faststart);
         run_mapped(
             ffmpeg,
             &args,

@@ -47,6 +47,7 @@ pub(crate) fn build_ctx(
     req: &DownloadRequest,
     url: Url,
     final_url: Option<Url>,
+    job: std::sync::Weak<JobShared>,
 ) -> Result<Arc<HttpCtx>, EngineError> {
     let cfg = engine.config();
     let spec = ClientSpec {
@@ -64,12 +65,17 @@ pub(crate) fn build_ctx(
             .unwrap_or_else(|| cfg.user_agent.clone()),
         tls: engine.tls()?,
         pool_max_idle: 1,
+        cookies: Arc::new(super::client::SessionCookies::new(
+            &url,
+            req.cookies.as_deref(),
+        )),
+        job,
     };
     Ok(Arc::new(HttpCtx {
         spec,
         method: req.method,
         body: req.body.clone(),
-        headers: base_headers(&req.headers, req.cookies.as_deref(), req.referer.as_deref())?,
+        headers: base_headers(&req.headers, None, req.referer.as_deref())?,
         auth: AuthState::new(req.auth.clone()),
         sources: Sources::new(url, final_url, &req.mirrors),
         validators: Default::default(),
@@ -339,7 +345,7 @@ async fn setup(
         Some(r) => (r.url.clone(), r.final_url.clone()),
         None => (req.url.clone(), None),
     };
-    let mut ctx = build_ctx(engine, req, url.clone(), final_url)?;
+    let mut ctx = build_ctx(engine, req, url.clone(), final_url, Arc::downgrade(job))?;
     let host = host_key(&url);
     let permit = tokio::select! {
         p = engine.host_limits.acquire(&host) => p,
@@ -378,7 +384,7 @@ async fn setup(
                 {
                     let mut req_auto = req.clone();
                     req_auto.http = crate::request::HttpPreference::Auto;
-                    ctx = build_ctx(engine, &req_auto, url.clone(), None)?;
+                    ctx = build_ctx(engine, &req_auto, url.clone(), None, Arc::downgrade(job))?;
                     fetcher = HttpFetcher::new(ctx.clone(), 0);
                     with_retries!(job, max_retries, fetcher.probe(first_chunk, use_ranges))
                 }
@@ -386,9 +392,7 @@ async fn setup(
             }
             .map_err(|e| match e {
                 // Refused at once: it ran out before the download started.
-                EngineError::Http { status: 403 | 410 } if short_lived => {
-                    EngineError::LinkExpired
-                }
+                EngineError::Http { status: 403 | 410 } if short_lived => EngineError::LinkExpired,
                 e => e,
             })?;
             let (total, ranged) = match probe.mode {

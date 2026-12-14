@@ -85,6 +85,7 @@ export interface SegmentInfo {
 }
 
 export interface ItemDetails {
+  httpLog?: string[];
   item: DownloadItem;
   segments: SegmentInfo[];
   progress?: Progress | null;
@@ -282,6 +283,9 @@ export interface Settings {
     maxConnectionsPerHost: number;
     /** Trackers added to every torrent next to its own (#175). */
     torrentTrackers?: string[];
+    torrentUploadBps?: number;
+    torrentSeedPercent?: number;
+    torrentSequential?: boolean;
   };
   proxy: {
     mode: "none" | "system" | "http" | "socks5";

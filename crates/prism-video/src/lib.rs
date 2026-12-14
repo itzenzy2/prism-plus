@@ -75,6 +75,7 @@ fn without_page_cookies(
 struct Inner {
     tools_dir: PathBuf,
     opts: RwLock<VideoOptions>,
+    locked_browser: RwLock<Option<String>>,
     versions: tools::VersionCache,
     /// Serializes installs/updates.
     install_lock: tokio::sync::Mutex<()>,
@@ -94,6 +95,7 @@ impl VideoService {
             inner: Arc::new(Inner {
                 tools_dir,
                 opts: RwLock::new(opts),
+                locked_browser: RwLock::new(None),
                 versions: tools::VersionCache::default(),
                 install_lock: tokio::sync::Mutex::new(()),
             }),
@@ -102,16 +104,40 @@ impl VideoService {
 
     pub fn set_options(&self, opts: VideoOptions) {
         if let Ok(mut o) = self.inner.opts.write() {
+            if o.cookies_from_browser != opts.cookies_from_browser {
+                *self.inner.locked_browser.write().unwrap() = None;
+            }
             *o = opts;
         }
     }
 
     pub fn options(&self) -> VideoOptions {
-        self.inner
+        let mut opts = self
+            .inner
             .opts
             .read()
             .map(|o| o.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if opts.cookies_from_browser.is_some()
+            && opts.cookies_from_browser == *self.inner.locked_browser.read().unwrap()
+        {
+            opts.cookies_from_browser = None;
+        }
+        opts
+    }
+
+    fn cookie_retry(&self, opts: &VideoOptions, e: &VideoError) -> VideoOptions {
+        if cfg!(windows)
+            && opts.cookies_from_browser.as_deref().is_some_and(|b| {
+                matches!(
+                    b.split([':', '+']).next(),
+                    Some("chrome" | "chromium" | "edge" | "brave" | "opera" | "vivaldi")
+                )
+            })
+        {
+            *self.inner.locked_browser.write().unwrap() = opts.cookies_from_browser.clone();
+        }
+        without_browser_cookies(opts, e)
     }
 
     pub fn tools_dir(&self) -> &Path {
@@ -388,7 +414,7 @@ impl VideoService {
         let opts = self.options();
         match self.probe_with(url, ctx, &opts).await {
             Err(e) if e.is_cookie_read_failure() && opts.cookies_from_browser.is_some() => self
-                .probe_with(url, ctx, &without_browser_cookies(&opts, &e))
+                .probe_with(url, ctx, &self.cookie_retry(&opts, &e))
                 .await
                 .map_err(|e2| e2.after_cookie_read_failure(&e)),
             r => r,
@@ -549,7 +575,7 @@ impl VideoService {
         {
             // yt-dlp reads the cookies before it downloads anything, so a retry starts clean.
             Err(e) if e.is_cookie_read_failure() && opts.cookies_from_browser.is_some() => self
-                .run_ytdlp_with(job, progress, cancel, &without_browser_cookies(&opts, &e))
+                .run_ytdlp_with(job, progress, cancel, &self.cookie_retry(&opts, &e))
                 .await
                 .map_err(|e2| e2.after_cookie_read_failure(&e)),
             r => r,
@@ -570,7 +596,12 @@ impl VideoService {
         }
         // An MP4 that yt-dlp's ffmpeg writes gets the movie timescale pinned too (#241).
         let pinned;
-        let pin = ffmpeg::ytdlp_movie_timescale_args(&job.args);
+        let mut pin = ffmpeg::ytdlp_movie_timescale_args(&job.args);
+        if opts.mp4_faststart {
+            for value in pin.iter_mut().skip(1).step_by(2) {
+                value.push_str(" -movflags +faststart");
+            }
+        }
         let job = match self.tool_paths().ffmpeg {
             Some(ff) if !pin.is_empty() && ffmpeg::knows_movie_timescale(&ff).await => {
                 pinned = YtDlpJob {
@@ -641,7 +672,17 @@ impl VideoService {
         let ffmpeg = self.require(Tool::Ffmpeg)?;
         let flat = media::decode_tiles(&ffmpeg, info, cancel).await?;
         let info = flat.as_ref().map_or(info, |(i, _)| i);
-        media::convert::convert(&ffmpeg, info, target, quality, out, progress, cancel).await
+        media::convert::convert(
+            &ffmpeg,
+            self.options().mp4_faststart,
+            info,
+            target,
+            quality,
+            out,
+            progress,
+            cancel,
+        )
+        .await
     }
 
     /// Make `info` smaller than `target` bytes, written to `out` (extension from the plan).
@@ -656,7 +697,16 @@ impl VideoService {
         let ffmpeg = self.require(Tool::Ffmpeg)?;
         let flat = media::decode_tiles(&ffmpeg, info, cancel).await?;
         let info = flat.as_ref().map_or(info, |(i, _)| i);
-        media::shrink::shrink(&ffmpeg, info, target, out, progress, cancel).await
+        media::shrink::shrink(
+            &ffmpeg,
+            self.options().mp4_faststart,
+            info,
+            target,
+            out,
+            progress,
+            cancel,
+        )
+        .await
     }
 
     /// ffmpeg mux / convert / embed for the accelerated path. Progress is optional.
@@ -668,7 +718,15 @@ impl VideoService {
     ) -> Result<PathBuf> {
         let ffmpeg = self.require(Tool::Ffmpeg)?;
         let client = tools::http_client(&self.options(), true)?;
-        ffmpeg::postprocess(&ffmpeg, &client, job, progress.as_ref(), &cancel).await
+        ffmpeg::postprocess(
+            &ffmpeg,
+            &client,
+            self.options().mp4_faststart,
+            job,
+            progress.as_ref(),
+            &cancel,
+        )
+        .await
     }
 }
 
@@ -682,6 +740,26 @@ mod tests {
             code: Some(1),
             message: message.into(),
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn locked_chromium_profile_is_skipped_until_the_browser_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = VideoOptions {
+            cookies_from_browser: Some("chrome:Default".into()),
+            ..Default::default()
+        };
+        let svc = VideoService::new(tmp.path().to_owned(), opts.clone());
+        svc.cookie_retry(&opts, &failed("Could not copy Chrome cookie database"));
+        svc.set_options(opts.clone());
+        assert!(svc.options().cookies_from_browser.is_none());
+        opts.cookies_from_browser = Some("firefox".into());
+        svc.set_options(opts);
+        assert_eq!(
+            svc.options().cookies_from_browser.as_deref(),
+            Some("firefox")
+        );
     }
 
     #[test]

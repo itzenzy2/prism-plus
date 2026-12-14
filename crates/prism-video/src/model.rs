@@ -27,6 +27,8 @@ pub enum UpdateChannel {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VideoOptions {
+    /// Relocate MP4 metadata for playback before the download finishes.
+    pub mp4_faststart: bool,
     /// Custom yt-dlp binary. `None` = managed copy, then system PATH.
     #[serde(deserialize_with = "empty_as_none")]
     pub ytdlp_path: Option<PathBuf>,
@@ -65,6 +67,7 @@ pub struct VideoOptions {
 impl Default for VideoOptions {
     fn default() -> Self {
         VideoOptions {
+            mp4_faststart: false,
             ytdlp_path: None,
             ffmpeg_path: None,
             deno_path: None,

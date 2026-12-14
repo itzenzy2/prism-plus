@@ -33,6 +33,9 @@ const STATUS: Record<Status, Omit<StatusView, "detail">> = {
 export function statusView(item: DownloadItem, progress?: Progress | null): StatusView {
   const status = progress?.status ?? item.status;
   const base = STATUS[status] ?? STATUS.idle;
+  if (item.kind === "torrent" && progress?.detail?.startsWith("Seeding ")) {
+    return { ...base, label: "Seeding", detail: progress.detail };
+  }
   const label = t(base.label);
   let detail = label;
   if (status === "failed" && item.error) detail = item.error;

@@ -78,6 +78,7 @@ export interface CaptureDecision {
 }
 
 export interface ItemPatch {
+  autoHttp?: boolean;
   fileName?: string;
   saveDir?: string;
   description?: string;
@@ -117,6 +118,12 @@ export interface VideoEntry {
   url: string;
   title?: string | null;
   index?: number;
+}
+
+export interface TorrentOptions {
+  uploadBps: number;
+  seedPercent: number;
+  sequential: boolean;
 }
 
 export interface TorrentMeta {
@@ -213,6 +220,8 @@ export const api = {
   addStream: (stream: SniffedStream, pageUrl?: string, title?: string) =>
     invoke<DownloadItem>("add_stream", { args: { stream, pageUrl, title } }),
 
+  torrentOptions: (id: string) => invoke<{options: TorrentOptions; meta: TorrentMeta; selected: number[] | null}>("torrent_options", { id, change: null }),
+  saveTorrentOptions: (id: string, options: TorrentOptions, files: number[]) => invoke<void>("torrent_options", { id, change: [options, files] }),
   inspectTorrent: (source: TorrentSource) => invoke<TorrentMeta>("inspect_torrent", { source }),
   readTorrentFile: (path: string) => invoke<TorrentSource>("read_torrent_file", { path }),
   hfContext: () => invoke<HfContext>("hf_context"),
@@ -263,6 +272,9 @@ export const api = {
   clearStatistics: () => invoke<void>("clear_statistics"),
   redownload: (id: string) => invoke<void>("redownload", { id }),
   updateItem: (id: string, patch: ItemPatch) => invoke<DownloadItem>("update_item", { id, patch }),
+  whenDone: (type?: "none" | "sleep" | "shutdown") => invoke<{ type: "none" | "sleep" | "shutdown" }>("when_done", { change: type ? { type } : null }),
+  waitForAddress: (id: string, enable: boolean) => invoke<void>("wait_for_address", { id, enable }),
+  refreshAddress: (id: string, url?: string) => invoke<boolean>("refresh_address", { id, url: url ?? null }),
   itemDetails: (id: string) => invoke<ItemDetails | null>("item_details", { id }),
   openItem: (id: string) => invoke<void>("open_item", { id }),
   revealItem: (id: string) => invoke<void>("reveal_item", { id }),

@@ -6,6 +6,7 @@ use crate::model::*;
 use crate::platform::{self, PowerAction};
 use crate::scheduler;
 use anyhow::{Result, anyhow};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -405,6 +406,66 @@ impl Core {
         }
         self.admit();
         self.detect_finished_queues();
+        self.check_finish();
+    }
+
+    /// Session only. Track this batch so a pause, removal or failure never counts as success.
+    pub fn when_done(&self, change: Option<PostAction>) -> Result<PostAction> {
+        let mut st = self.0.state.lock();
+        if let Some(action) = change {
+            anyhow::ensure!(
+                matches!(
+                    action,
+                    PostAction::None | PostAction::Sleep | PostAction::Shutdown
+                ),
+                "Unsupported action"
+            );
+            st.finish = if action == PostAction::None {
+                None
+            } else {
+                let ids: HashSet<_> = st
+                    .items
+                    .values()
+                    .filter(|i| !i.trashed && (i.status.is_active() || i.status == Status::Queued))
+                    .map(|i| i.id.clone())
+                    .collect();
+                anyhow::ensure!(!ids.is_empty(), "Start a download first");
+                Some((action, ids))
+            };
+        }
+        Ok(st
+            .finish
+            .as_ref()
+            .map(|(a, _)| a.clone())
+            .unwrap_or_default())
+    }
+
+    fn check_finish(&self) {
+        let action = {
+            let mut s = self.0.state.lock();
+            let Some((action, mut ids)) = s.finish.take() else {
+                return;
+            };
+            ids.extend(
+                s.items
+                    .values()
+                    .filter(|i| !i.trashed && (i.status.is_active() || i.status == Status::Queued))
+                    .map(|i| i.id.clone()),
+            );
+            if ids.iter().any(|id| {
+                s.items.get(id).is_none_or(|i| {
+                    i.trashed || matches!(i.status, Status::Failed | Status::Paused | Status::Idle)
+                })
+            }) {
+                return;
+            }
+            if !s.jobs.is_empty() || !ids.iter().all(|id| s.items[id].status == Status::Completed) {
+                s.finish = Some((action, ids));
+                return;
+            }
+            action
+        };
+        self.schedule_action(action, true);
     }
 
     fn detect_finished_queues(&self) {
@@ -456,6 +517,10 @@ impl Core {
 
     /// Run a post-queue action. Power actions wait for a grace period the user can cancel.
     pub fn run_post_action(&self, action: PostAction) {
+        self.schedule_action(action, false);
+    }
+
+    fn schedule_action(&self, action: PostAction, require_idle: bool) {
         let _rt = crate::rt::enter();
         match action {
             PostAction::None => {}
@@ -470,7 +535,9 @@ impl Core {
             PostAction::Exit => self.emit(CoreEvent::ExitRequested),
             power => {
                 let token = tokio_util::sync::CancellationToken::new();
-                *self.0.post_action_cancel.lock() = Some(token.clone());
+                if let Some(old) = self.0.post_action_cancel.lock().replace(token.clone()) {
+                    old.cancel();
+                }
                 self.emit(CoreEvent::PostActionPending {
                     action: power.clone(),
                     seconds: POST_ACTION_GRACE_SECS,
@@ -481,6 +548,7 @@ impl Core {
                         _ = token.cancelled() => tracing::info!("post action cancelled"),
                         _ = tokio::time::sleep(Duration::from_secs(POST_ACTION_GRACE_SECS as u64)) => {
                             core.checkpoint().await;
+                            if token.is_cancelled() || (require_idle && core.0.state.lock().items.values().any(|i| !i.trashed && (i.status.is_active() || i.status==Status::Queued))) { return; }
                             let a = match power {
                                 PostAction::Sleep => PowerAction::Sleep,
                                 PostAction::Hibernate => PowerAction::Hibernate,
@@ -611,5 +679,33 @@ mod tests {
         core.stop_queue("main");
         core.queue_tick();
         assert!(!finish_action_ran(&mut rx).await, "no finish action");
+    }
+
+    #[tokio::test]
+    async fn one_shot_power_action_requires_a_successful_batch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_in(tmp.path()).await;
+        assert!(core.when_done(Some(PostAction::Sleep)).is_err());
+        assert!(
+            core.when_done(Some(PostAction::Command("invalid".into())))
+                .is_err()
+        );
+        for status in [Status::Paused, Status::Failed, Status::Completed] {
+            core.0.state.lock().items.insert(
+                "test".into(),
+                DownloadItem {
+                    id: "test".into(),
+                    status: Status::Downloading,
+                    ..Default::default()
+                },
+            );
+            core.when_done(Some(PostAction::Sleep)).unwrap();
+            core.0.state.lock().items.get_mut("test").unwrap().status = status;
+            core.check_finish();
+            let countdown = core.0.post_action_cancel.lock().is_some();
+            core.cancel_post_action();
+            assert_eq!(countdown, status == Status::Completed);
+            assert_eq!(core.when_done(None).unwrap(), PostAction::None);
+        }
     }
 }

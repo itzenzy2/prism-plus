@@ -156,6 +156,16 @@ impl Engine {
         self.inner.host_limits.learned()
     }
 
+    /// Learned limits with the time of observation in Unix seconds.
+    pub fn host_limit_snapshot(&self) -> Vec<(String, u32, u64)> {
+        self.inner.host_limits.snapshot()
+    }
+
+    /// Restore a snapshot before starting jobs, preserving the original expiration.
+    pub fn restore_host_limits(&self, rows: Vec<(String, u32, u64)>) {
+        self.inner.host_limits.restore(rows);
+    }
+
     /// Sets (or with `None` forgets) a learned connection limit for `host` (`host[:port]`).
     pub fn set_host_limit(&self, host: &str, connections: Option<u32>) {
         self.inner
@@ -168,7 +178,13 @@ impl Engine {
     pub async fn probe(&self, req: &DownloadRequest) -> Result<ProbeInfo, EngineError> {
         match req.url.scheme() {
             "http" | "https" => {
-                let ctx = http::download::build_ctx(&self.inner, req, req.url.clone(), None)?;
+                let ctx = http::download::build_ctx(
+                    &self.inner,
+                    req,
+                    req.url.clone(),
+                    None,
+                    Default::default(),
+                )?;
                 let mut f = http::fetcher::HttpFetcher::new(ctx, 0);
                 let (min_request, _) = self.inner.request_sizes(req.max_request_size);
                 let probe = f

@@ -1,3 +1,4 @@
+import { listValue, saveListValue } from "../lib/listSession";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Checkbox } from "../components/Controls";
@@ -46,6 +47,7 @@ export function DownloadTable() {
   const rowH = ROW[density];
 
   const virt = useVirtualizer({
+    initialOffset: () => Number(listValue("scroll")) || 0,
     count: ids.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => rowH,
@@ -166,6 +168,7 @@ export function DownloadTable() {
     <section className="table" style={{ ["--grid" as string]: template, ["--row-min" as string]: `${minWidth}px`, ["--row-h" as string]: `${rowH}px` }}>
       <div
         ref={scrollRef}
+        onScroll={e => saveListValue("scroll", String(e.currentTarget.scrollTop))}
         className="table__body"
         role="grid"
         aria-label={t("Downloads")}

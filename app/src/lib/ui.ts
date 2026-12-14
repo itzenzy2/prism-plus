@@ -1,3 +1,4 @@
+import { listValue, saveListValue } from "./listSession";
 // UI-only state (open sheets/dialogs, context menu, toasts, layout preferences).
 // Domain state lives in store.ts; this never talks to the backend.
 
@@ -111,8 +112,8 @@ const persisted = (s: UiState): Persisted => ({ bottomOpen: s.bottomOpen, bottom
 
 export const useUi = create<UiState>((set, get) => ({
   ...load(),
-  filter: "all",
-  setFilter: (filter) => set({ filter }),
+  filter: (["all","active","queued","completed","failed","missing"] as StatusFilter[]).find(v => v === listValue("filter")) ?? "all",
+  setFilter: (filter) => { saveListValue("filter", filter); set({ filter }); },
   sheet: null,
   dialog: null,
   menu: null,

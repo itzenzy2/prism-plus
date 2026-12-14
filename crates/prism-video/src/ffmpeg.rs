@@ -261,6 +261,17 @@ pub fn iso639_2(lang: &str) -> String {
     code.to_string()
 }
 
+/// Retain the compatibility timescale when a full MP4 rewrite is disabled.
+pub(crate) fn apply_faststart(args: &mut Vec<String>, faststart: bool) {
+    if !faststart
+        && let Some(i) = args
+            .windows(2)
+            .position(|pair| pair == ["-movflags", "+faststart"])
+    {
+        args.drain(i..i + 2);
+    }
+}
+
 fn is_aac(codec: Option<&str>) -> bool {
     codec.is_some_and(|c| c.starts_with("mp4a.40") || c == "aac")
 }
@@ -806,6 +817,7 @@ pub(crate) async fn cut_encoder(ffmpeg: &Path, container: Container) -> Vec<Stri
 pub(crate) async fn postprocess(
     ffmpeg: &Path,
     client: &reqwest::Client,
+    faststart: bool,
     job: &PostProcess,
     progress: Option<&UnboundedSender<YtProgress>>,
     cancel: &CancellationToken,
@@ -918,7 +930,8 @@ pub(crate) async fn postprocess(
             _ => Vec::new(),
         },
     };
-    let args = build_ffmpeg_args(&job_eff, &inputs, &out_tmp);
+    let mut args = build_ffmpeg_args(&job_eff, &inputs, &out_tmp);
+    apply_faststart(&mut args, faststart);
     let stage = if job.cut.is_some() {
         Stage::Cutting
     } else if audio_only {
@@ -992,6 +1005,15 @@ pub(crate) async fn postprocess(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faststart_is_optional_without_losing_movie_timescale() {
+        let mut args = mov_flags().to_vec();
+        apply_faststart(&mut args, true);
+        assert_eq!(args, mov_flags());
+        apply_faststart(&mut args, false);
+        assert_eq!(args, ["-movie_timescale", "1000"]);
+    }
 
     #[test]
     fn movie_timescale_is_dropped_for_an_older_ffmpeg() {

@@ -160,6 +160,7 @@ pub async fn list_variants(
         tls: base_tls_config().map_err(|e| EngineError::Network {
             message: format!("TLS setup failed: {e}"),
         })?,
+        cookies: Default::default(), job: Default::default(),
         pool_max_idle: 1,
     };
     let client = build_client(&spec)?;
@@ -1058,6 +1059,7 @@ async fn run_inner(
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| cfg.user_agent.clone()),
         tls: engine.tls().map_err(fail)?,
+        cookies: Default::default(), job: Default::default(),
         pool_max_idle: connections,
     };
     let client = build_client(&spec).map_err(fail)?;

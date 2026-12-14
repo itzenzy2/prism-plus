@@ -86,7 +86,7 @@ export function itemMenu(ids: string[]): MenuEntry[] {
       // Starting over replaces a finished file that's still on disk: ask first, then.
       onSelect: () => (list.some((i) => i.status === "completed" && !st.missing[i.id]) ? ui.openDialog({ kind: "redownload", ids }) : actions.redownload(ids)),
     },
-    { label: t("Refresh download address…"), icon: "refresh-url", disabled: !one || done, onSelect: () => one && ui.openDialog({ kind: "refreshUrl", id: one.id }) },
+    { label: t("Refresh download address…"), icon: "refresh-url", disabled: !one || one.kind !== "http" || !["paused","failed","idle"].includes(one.status), onSelect: () => one && ui.openDialog({ kind: "refreshUrl", id: one.id }) },
     { label: t("Speed limit…"), icon: "speed-limiter", onSelect: () => ui.openDialog({ kind: "speedLimit", ids }) },
     { separator: true },
     { label: t("Move to folder…"), icon: "folder-open", onSelect: () => void actions.moveToFolder(ids) },

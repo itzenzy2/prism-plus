@@ -12,6 +12,9 @@ mod grab;
 mod jobs;
 mod peek;
 mod queues;
+mod recovery;
+mod torrent_options;
+pub use torrent_options::TorrentOptions;
 
 pub(crate) use capture::wildcard;
 pub use capture::{
@@ -85,6 +88,7 @@ pub struct ItemPatch {
     /// New address ("Refresh download address").
     pub url: Option<String>,
     pub connections: Option<u8>,
+    pub auto_http: Option<bool>,
     pub speed_limit: Option<u64>,
     pub checksum: Option<Option<String>>,
     pub username: Option<String>,
@@ -103,6 +107,9 @@ pub(crate) struct State {
     /// Recent yt-dlp probes by page URL (the in-page menu probes, then picks a format).
     pub video_probes: HashMap<String, (std::time::Instant, serde_json::Value)>,
     pub grabbers: HashMap<String, crate::grabber::CancelFlag>,
+    finish: Option<(PostAction, HashSet<String>)>,
+    refresh: Option<recovery::PendingRefresh>,
+    pub http_logs: HashMap<String, VecDeque<String>>,
     pub speed_history: HashMap<String, VecDeque<u64>>,
     /// Items whose row must be persisted at the next checkpoint.
     pub dirty: HashSet<String>,
@@ -125,6 +132,7 @@ pub(crate) struct Inner {
     pub data_dir: PathBuf,
     pub ipc: Mutex<Option<crate::ipc::IpcServer>>,
     pub clipboard: Mutex<Option<crate::clipboard::ClipboardMonitor>>,
+    host_snapshot: Mutex<Option<String>>,
     pub post_action_cancel: Mutex<Option<tokio_util::sync::CancellationToken>>,
     /// Last time the browser extension talked to us (ms since epoch, 0 = never).
     pub ext_seen: std::sync::atomic::AtomicI64,
@@ -195,6 +203,11 @@ impl Core {
         }
 
         let engine = prism_engine::Engine::new(jobs::engine_config(&settings));
+        if let Some(saved) = db.get_setting("hostLimits")?
+            && let Ok(rows) = serde_json::from_str(&saved)
+        {
+            engine.restore_host_limits(rows);
+        }
         let video = prism_video::VideoService::new(
             opts.data_dir.join("tools"),
             jobs::video_options(&settings),
@@ -221,6 +234,9 @@ impl Core {
             video_probes: HashMap::new(),
             grabbers: HashMap::new(),
             speed_history: HashMap::new(),
+            finish: None,
+            refresh: None,
+            http_logs: HashMap::new(),
             dirty: HashSet::new(),
             queue_was_busy: HashSet::new(),
             last_schedule_tick: chrono::Local::now().naive_local(),
@@ -238,6 +254,7 @@ impl Core {
             data_dir: opts.data_dir.clone(),
             ipc: Mutex::new(None),
             clipboard: Mutex::new(None),
+            host_snapshot: Mutex::new(None),
             post_action_cancel: Mutex::new(None),
             ext_seen: std::sync::atomic::AtomicI64::new(
                 std::fs::read_to_string(opts.data_dir.join("extension-seen"))
@@ -423,7 +440,7 @@ impl Core {
         self.apply_engine_config();
         self.0.video.set_options(jobs::video_options(&s));
         if let Some(t) = self.0.torrent.get() {
-            t.set_limits(global, global);
+            t.set_limits(global, s.connection.torrent_upload_bps);
             t.set_extra_trackers(s.connection.extra_trackers());
         }
     }
@@ -526,6 +543,23 @@ impl Core {
             return Err(anyhow!("Pause the download before renaming or moving it"));
         }
         let current = self.item(id).ok_or_else(|| anyhow!("unknown item"))?;
+        if let Some(raw) = &patch.url
+            && current.kind == ItemKind::Http
+        {
+            let url = url::Url::parse(raw)?;
+            anyhow::ensure!(
+                matches!(url.scheme(), "http" | "https"),
+                "Use an HTTP or HTTPS address"
+            );
+            // Existing API clients may change a paused URL before calling start_items.
+            // The engine verifies the saved validators and byte overlap on resume.
+            if running {
+                anyhow::ensure!(
+                    url.origin() == url::Url::parse(&current.url)?.origin(),
+                    "Pause the download before switching servers"
+                );
+            }
+        }
         // Moving/renaming a finished file moves it on disk too.
         if current.status == Status::Completed
             && (patch.file_name.is_some() || patch.save_dir.is_some())
@@ -558,6 +592,11 @@ impl Core {
                 if let Some(v) = patch.queue_id {
                     item.queue_id = v;
                 }
+                if let Some(v) = patch.auto_http
+                    && let Some(r) = item.request.as_mut()
+                {
+                    r["autoHttp"] = serde_json::json!(v);
+                }
                 if let Some(v) = patch.connections {
                     item.connections = v.clamp(1, 32);
                 }
@@ -568,6 +607,17 @@ impl Core {
                     item.checksum = v.filter(|s| !s.trim().is_empty());
                 }
                 if let Some(url) = patch.url {
+                    if item.kind == ItemKind::Http
+                        && url::Url::parse(&item.url).ok().map(|u| u.origin())
+                            != url::Url::parse(&url).ok().map(|u| u.origin())
+                    {
+                        forget_credentials(item);
+                        item.referer = None;
+                        if let Some(r) = item.request.as_mut() {
+                            r["headers"] = serde_json::json!([]);
+                            r["referer"] = serde_json::Value::Null;
+                        }
+                    }
                     item.url = url.clone();
                     item.final_url = None;
                     jobs::set_request_url(item, &url);
@@ -858,6 +908,7 @@ impl Core {
                 });
             } else {
                 self.0.state.lock().items.remove(id);
+                self.0.state.lock().http_logs.remove(id);
                 self.0.db.delete_download(id)?;
                 removed.push(id.clone());
             }
@@ -951,6 +1002,11 @@ impl Core {
                 .get(id)
                 .map(|h| h.iter().copied().collect())
                 .unwrap_or_default(),
+            http_log: st
+                .http_logs
+                .get(id)
+                .map(|log| log.iter().cloned().collect())
+                .unwrap_or_default(),
             torrent: job.and_then(|j| j.torrent_details(self)),
             item,
         })
@@ -1040,6 +1096,7 @@ impl Core {
     /// Persist resume state of running jobs. Each job's checkpoint flushes and fsyncs its
     /// data first, so the stored state never claims bytes that are not on disk.
     pub async fn checkpoint(&self) {
+        self.save_host_limits();
         let jobs: Vec<(String, Job)> = {
             let st = self.0.state.lock();
             st.jobs
@@ -1069,7 +1126,22 @@ impl Core {
         }
     }
 
+    fn save_host_limits(&self) {
+        let mut last = self.0.host_snapshot.lock();
+        let Ok(rows) = serde_json::to_string(&self.0.engine.host_limit_snapshot()) else {
+            return;
+        };
+        if last.as_ref() == Some(&rows) {
+            return;
+        }
+        match self.0.db.set_setting("hostLimits", &rows) {
+            Ok(()) => *last = Some(rows),
+            Err(err) => tracing::warn!("Saving host limits failed: {err}"),
+        }
+    }
+
     async fn handle_outcome(&self, outcome: JobOutcome) {
+        self.save_host_limits();
         let id = outcome.id.clone();
         self.0.state.lock().jobs.remove(&id);
         platform_keep_awake(self);
@@ -1205,7 +1277,7 @@ impl Core {
         } else {
             0
         };
-        engine.set_limits(global, global);
+        engine.set_limits(global, s.connection.torrent_upload_bps);
         engine.set_extra_trackers(s.connection.extra_trackers());
         Ok(engine)
     }
@@ -1309,6 +1381,8 @@ impl Core {
     }
 
     pub async fn shutdown(&self) {
+        self.0.state.lock().finish = None;
+        self.cancel_post_action();
         let ids: Vec<String> = self.0.state.lock().jobs.keys().cloned().collect();
         self.checkpoint().await;
         self.pause_items(&ids);
@@ -1676,5 +1750,21 @@ mod tests {
         std::fs::write(&part, "x").unwrap();
         remove_item_files(&item("next.zip"));
         assert!(!part.exists());
+    }
+
+    #[tokio::test]
+    async fn host_limits_survive_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = || CoreOptions {
+            data_dir: tmp.path().to_owned(),
+            ipc: false,
+            clipboard: false,
+        };
+        let core = Core::start(opts()).await.unwrap();
+        core.0.engine.set_host_limit("example.org", Some(1));
+        core.shutdown().await;
+        let reopened = Core::start(opts()).await.unwrap();
+        assert_eq!(reopened.0.engine.host_limits()[0].connections, 1);
+        reopened.shutdown().await;
     }
 }

@@ -1530,3 +1530,24 @@ async fn finished_download_carries_the_mark_of_the_web() {
         )
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redirected_workers_share_session_cookies() {
+    let server = default_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let target = server.url("/file/session.bin?size=8388608&seed=31&throttle=4M");
+    let enc: String = url::form_urlencoded::byte_serialize(target.as_bytes()).collect();
+    let mut req = request(
+        &server.url(&format!("/redirect/2?rotate_cookie=1&to={enc}")),
+        dir.path(),
+        4,
+    );
+    req.cookies = Some("sid=old; keep=yes".into());
+    let done = wait(&engine().start(req, None, vec![]), 60).await.unwrap();
+    assert_eq!(sha256_file(&done.path), expected_sha256(31, 8 * MIB));
+    let stats = server.stats();
+    assert!(stats.requests.len() >= 3);
+    for r in stats.requests.iter().skip(1) {
+        assert_eq!(r.cookie.as_deref(), Some("keep=yes; sid=rotated"));
+    }
+}
