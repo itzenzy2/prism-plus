@@ -10,7 +10,24 @@ const optionsSender = { id: ownId, tab: { id: 2 } as chrome.tabs.Tab, url: `${ex
 
 describe('isAllowedSender', () => {
   it('rejects privileged messages from content scripts in web pages', () => {
-    for (const kind of ['popupState', 'refreshStatus', 'downloadMedia', 'collect', 'setPaused', 'openApp', 'syncSettings', 'saveSettings'] as const) {
+    for (const kind of [
+      'popupState',
+      'popupGroups',
+      'downloadGroupOption',
+      'toggleSiteExcluded',
+      'setExtensiveDetection',
+      'setCompactPopup',
+      'rescanTab',
+      'hideGroup',
+      'unhideAllGroups',
+      'refreshStatus',
+      'downloadMedia',
+      'collect',
+      'setPaused',
+      'openApp',
+      'syncSettings',
+      'saveSettings',
+    ] as const) {
       expect(isAllowedSender(kind, tabSender, ownId, extBase)).toBe(false);
       expect(isAllowedSender(kind, popupSender, ownId, extBase)).toBe(true);
       expect(isAllowedSender(kind, optionsSender, ownId, extBase)).toBe(true);
@@ -18,7 +35,7 @@ describe('isAllowedSender', () => {
   });
 
   it('allows content-script messages from own extension tabs but rejects foreign extension ids', () => {
-    for (const kind of ['bypass', 'videoOptions', 'videoDownload'] as const) {
+    for (const kind of ['bypass', 'videoOptions', 'videoDownload', 'pageEvent', 'pageMeta'] as const) {
       expect(isAllowedSender(kind, tabSender, ownId, extBase)).toBe(true);
       expect(isAllowedSender(kind, { ...tabSender, id: 'other-ext' }, ownId, extBase)).toBe(false);
     }

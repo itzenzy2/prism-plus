@@ -3,35 +3,69 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title data-i18n="extensionOptions">Prism — Extension options</title>
+    <title>Prism Plus — Extension options</title>
     <link rel="stylesheet" href="ui.css" />
     <link rel="stylesheet" href="options.css" />
   </head>
   <body>
     <div class="page">
       <header class="hero">
-        <span id="mark"></span>
+        <span class="tile hero-tile" id="mark"></span>
         <div>
-          <h1 data-i18n="browserIntegration">Prism browser integration</h1>
-          <p class="muted" id="source-line" data-i18n="settingsFollowApp">Settings follow the Prism app.</p>
+          <h1>Prism Plus browser integration</h1>
+          <p class="muted" id="source-line" data-i18n="settingsFollowApp">Settings follow the Prism Plus app.</p>
         </div>
         <span class="spacer"></span>
-        <button class="btn" id="sync" type="button" data-i18n="syncFromPrism">Sync from Prism</button>
+        <button class="btn" id="sync" type="button">Sync from Prism Plus</button>
       </header>
 
-      <form id="form" class="glass card" autocomplete="off">
+      <form id="form" class="card" autocomplete="off">
         <section class="field toggle">
-          <div><label for="captureEnabled" data-i18n="captureDownloads">Capture downloads</label><p class="muted small" data-i18n="captureHint">Hand matching browser downloads to Prism.</p></div>
+          <div>
+            <label for="captureEnabled" data-i18n="captureDownloads">Capture downloads</label>
+            <p class="muted small" data-i18n="captureHint">Hand matching browser downloads to Prism Plus.</p>
+          </div>
           <label class="switch"><input type="checkbox" id="captureEnabled" /><span></span></label>
         </section>
+
         <section class="field toggle">
-          <div><label for="showVideoButton" data-i18n="showVideoButton">Show “Download” button on videos</label><p class="muted small" data-i18n="showVideoButtonHint">A floating button appears when you hover a video.</p></div>
+          <div>
+            <label for="extensiveDetection">Extensive media detection</label>
+            <p class="muted small">Intercept deep fetch, XHR, and MediaSource streams in the page’s main world.</p>
+          </div>
+          <label class="switch"><input type="checkbox" id="extensiveDetection" /><span></span></label>
+        </section>
+
+        <section class="field toggle">
+          <div>
+            <label for="compactPopup">Compact popup layout</label>
+            <p class="muted small">Use tighter spacing and smaller thumbnails in the popup media list.</p>
+          </div>
+          <label class="switch"><input type="checkbox" id="compactPopup" /><span></span></label>
+        </section>
+
+        <section class="field toggle">
+          <div>
+            <label for="showVideoButton" data-i18n="showVideoButton">Show “Download” button on videos</label>
+            <p class="muted small" data-i18n="showVideoButtonHint">A floating button appears when you hover a video.</p>
+          </div>
           <label class="switch"><input type="checkbox" id="showVideoButton" /><span></span></label>
         </section>
+
         <section class="field toggle">
-          <div><label for="compactVideoButton" data-i18n="smallButton">Small button</label><p class="muted small" data-i18n="smallButtonHint">Just a round Prism icon, to cover less of the video.</p></div>
+          <div>
+            <label for="compactVideoButton" data-i18n="smallButton">Small button</label>
+            <p class="muted small" data-i18n="smallButtonHint">Just a round Prism icon, to cover less of the video.</p>
+          </div>
           <label class="switch"><input type="checkbox" id="compactVideoButton" /><span></span></label>
         </section>
+
+        <section class="field">
+          <label for="videoMinDurationSecs">Minimum video duration (seconds)</label>
+          <p class="muted small">Shorter videos will not show the floating page button. 0 = no limit.</p>
+          <input id="videoMinDurationSecs" class="tnum" type="number" min="0" step="1" />
+        </section>
+
         <section class="field">
           <label for="bypassKey" data-i18n="bypassKey">Bypass key</label>
           <p class="muted small" data-i18n="bypassKeyHint">Hold this key while clicking a link to let the browser download it.</p>
@@ -43,31 +77,37 @@
             <option value="none" data-i18n="none">None</option>
           </select>
         </section>
+
         <section class="field">
           <label for="extensions" data-i18n="captureFileTypes">File types to capture</label>
           <p class="muted small" data-i18n="captureFileTypesHint">Extensions separated by spaces. Wildcards allowed (e.g. <code>R0*</code>).</p>
           <textarea id="extensions" rows="4" spellcheck="false"></textarea>
         </section>
+
         <section class="field">
           <label for="mimeTypes" data-i18n="captureMimeTypes">MIME types to capture</label>
           <p class="muted small" data-i18n="captureMimeTypesHint">One per line. Entries ending in <code>/</code>, <code>-</code> or <code>*</code> are prefixes.</p>
           <textarea id="mimeTypes" rows="5" spellcheck="false"></textarea>
         </section>
+
         <section class="field">
           <label for="minSize" data-i18n="minSize">Minimum size (KB)</label>
           <p class="muted small" data-i18n="minSizeHint">Smaller downloads (when the size is known) stay in the browser. 0 = no limit.</p>
-          <input id="minSize" type="number" min="0" step="1" />
+          <input id="minSize" class="tnum" type="number" min="0" step="1" />
         </section>
+
         <section class="field">
           <label for="excludedSites" data-i18n="excludeSites">Never capture on these sites</label>
           <p class="muted small" data-i18n="excludeSitesHint">One per line: <code>example.com</code>, <code>*.example.com</code> or <code>https://example.com/path/*</code>.</p>
           <textarea id="excludedSites" rows="4" spellcheck="false"></textarea>
         </section>
+
         <section class="field">
           <label for="videoSites" data-i18n="videoSites">Sites resolved by Prism (quality picker)</label>
           <p class="muted small" data-i18n="videoSitesHint">On these sites the video button asks the app for available formats.</p>
           <textarea id="videoSites" rows="3" spellcheck="false"></textarea>
         </section>
+
         <footer class="actions">
           <span id="status" class="muted small" role="status"></span>
           <span class="spacer"></span>

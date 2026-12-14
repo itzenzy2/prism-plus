@@ -4,23 +4,106 @@
  */
 import { IS_FIREFOX, api } from '../shared/api';
 import type { NativeError } from '../shared/correlator';
-import type { ActionResult, InternalMessage, PopupState } from '../shared/messages';
 import { streamRowCount, visibleMedia } from '../shared/media';
+import type { ActionResult, InternalMessage, PopupGroupsState, PopupState } from '../shared/messages';
+import { type PageEvent, type PageMeta, isYouTubeUrl, youtubeVideoId } from '../shared/moss';
 import { PROTOCOL_VERSION } from '../shared/protocol';
+import { isExcluded } from '../shared/rules';
 import { normalizeSettings } from '../shared/settings';
 import { reflectConnection, setTabCount } from './badge';
 import { bypass, initChromiumCapture, initFirefoxCapture, lastCapture } from './capture';
 import { collectAndSend } from './collect';
 import { EXTENSION_VERSION, actionTimeout, detectBrowser, tabInfo, userAgent } from './context';
+import { clearStaleRules } from './dnr';
 import { createMenus, handleMenuClick, initMenus, sendSingleLink } from './menus';
 import { native } from './native';
 import { initRequestTracking } from './requests';
-import { clearTab, getTabMedia, initSniffer, onTabMediaChanged } from './sniffer';
-import { applyAppSettings, getConnection, getState, markConnected, markFailure, onConnectionChange, updateState } from './state';
 import { isAllowedSender } from './sender';
-import { downloadMedia, sendVideo, videoOptions } from './video';
+import {
+  clearTab,
+  getTabDetected,
+  getTabGroups,
+  getTabMedia,
+  getTabPageMeta,
+  handlePageEvent,
+  handlePageMeta,
+  initSniffer,
+  onTabMediaChanged,
+  refreshTabYouTube,
+} from './sniffer';
+import { applyAppSettings, getConnection, getState, markConnected, markFailure, onConnectionChange, updateState } from './state';
+import { downloadGroupOption, downloadMedia, sendVideo, videoOptions } from './video';
 
 export { isAllowedSender };
+
+const session = (api.storage as typeof api.storage & { session?: chrome.storage.StorageArea }).session;
+const hiddenTabs = new Map<number, string[]>();
+const hiddenKey = (tabId: number) => `hidden:${tabId}`;
+
+async function getHiddenGroups(tabId: number): Promise<string[]> {
+  if (tabId < 0) return [];
+  const mem = hiddenTabs.get(tabId);
+  if (mem) return mem;
+  try {
+    const r = session ? await session.get(hiddenKey(tabId)) : {};
+    const list = Array.isArray(r[hiddenKey(tabId)]) ? (r[hiddenKey(tabId)] as string[]) : [];
+    hiddenTabs.set(tabId, list);
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+async function setHiddenGroups(tabId: number, ids: string[]): Promise<void> {
+  if (tabId < 0) return;
+  hiddenTabs.set(tabId, ids);
+  if (!session) return;
+  try {
+    if (ids.length) await session.set({ [hiddenKey(tabId)]: ids });
+    else await session.remove(hiddenKey(tabId));
+  } catch {
+    /* ignore */
+  }
+}
+
+const HOOK_KINDS = new Set(['media', 'manifest', 'fetch', 'xhr', 'mse']);
+
+function sanitizePageEvent(raw: unknown): PageEvent | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const e = raw as Record<string, unknown>;
+  if (typeof e.kind !== 'string' || !HOOK_KINDS.has(e.kind)) return null;
+  const url = typeof e.url === 'string' ? e.url.slice(0, 30_000) : undefined;
+  if (url && !/^(https?:|blob:)/i.test(url)) return null;
+  const num = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+  return {
+    kind: e.kind as PageEvent['kind'],
+    url,
+    contentType: typeof e.contentType === 'string' ? e.contentType.slice(0, 200) : undefined,
+    width: num(e.width),
+    height: num(e.height),
+    duration: num(e.duration),
+    poster: typeof e.poster === 'string' ? e.poster.slice(0, 30_000) : undefined,
+    mime: typeof e.mime === 'string' ? e.mime.slice(0, 200) : undefined,
+    isBlob: Boolean(e.isBlob),
+    muted: Boolean(e.muted),
+    loop: Boolean(e.loop),
+    autoplay: Boolean(e.autoplay),
+    frameUrl: typeof e.frameUrl === 'string' ? e.frameUrl.slice(0, 30_000) : undefined,
+  };
+}
+
+function sanitizePageMeta(raw: unknown, fallbackUrl?: string): PageMeta | null {
+  const m = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const url = typeof m.url === 'string' && m.url ? m.url.slice(0, 30_000) : (fallbackUrl ?? '');
+  if (!url || !/^https?:/i.test(url)) return null;
+  return {
+    url,
+    title: typeof m.title === 'string' ? m.title.slice(0, 500) : undefined,
+    poster: typeof m.poster === 'string' ? m.poster.slice(0, 30_000) : undefined,
+    favicon: typeof m.favicon === 'string' ? m.favicon.slice(0, 30_000) : undefined,
+  };
+}
 
 // ---- wiring -------------------------------------------------------------------
 
@@ -39,6 +122,10 @@ initSniffer();
 // An open popup follows the page: streams arriving while it's open, a navigation clearing the list.
 onTabMediaChanged((tabId) => {
   api.runtime.sendMessage({ kind: 'mediaChanged', tabId }).catch(() => {});
+});
+api.tabs.onRemoved.addListener((tabId) => {
+  hiddenTabs.delete(tabId);
+  session?.remove(hiddenKey(tabId)).catch(() => {});
 });
 if (IS_FIREFOX) initFirefoxCapture();
 else initChromiumCapture();
@@ -69,10 +156,12 @@ function helloQuietly(): void {
 }
 
 api.runtime.onInstalled.addListener(() => {
+  void clearStaleRules();
   void createMenus();
   helloQuietly();
 });
 api.runtime.onStartup.addListener(() => {
+  void clearStaleRules();
   void createMenus();
   helloQuietly();
 });
@@ -80,16 +169,42 @@ api.alarms?.create('prism-watchdog', { periodInMinutes: 1 });
 api.alarms?.onAlarm.addListener((a) => {
   if (a.name === 'prism-watchdog') helloQuietly();
 });
-// Worker (re)start: open the port right away so the first capture is warm.
+// Worker (re)start: clear stale DNR session rules and open the native port so the first capture is warm.
+void clearStaleRules();
 helloQuietly();
 
 // ---- internal messages ------------------------------------------------------------
+
+async function resolveTargetTabId(tabId?: number): Promise<number> {
+  if (typeof tabId === 'number' && tabId >= 0) return tabId;
+  try {
+    const [active] = await api.tabs.query({ active: true, lastFocusedWindow: true });
+    if (active?.id !== undefined && active.id >= 0) return active.id;
+  } catch {
+    /* ignore */
+  }
+  return -1;
+}
 
 async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender): Promise<unknown> {
   switch (msg.kind) {
     case 'bypass':
       bypass.record(msg.url, Date.now());
       return { ok: true };
+    case 'pageEvent': {
+      const tabId = sender.tab?.id;
+      if (tabId === undefined || tabId < 0) return { ok: true };
+      const event = sanitizePageEvent(msg.event);
+      if (event) await handlePageEvent(tabId, event, msg.pageUrl ?? sender.url ?? sender.tab?.url);
+      return { ok: true };
+    }
+    case 'pageMeta': {
+      const tabId = sender.tab?.id;
+      if (tabId === undefined || tabId < 0) return { ok: true };
+      const meta = sanitizePageMeta(msg.meta, sender.url);
+      if (meta) await handlePageMeta(tabId, meta, sender.frameId === 0, sender.url);
+      return { ok: true };
+    }
     case 'videoOptions':
       return videoOptions(msg, sender.tab);
     case 'videoDownload':
@@ -101,6 +216,98 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
       setTabCount(msg.tabId, streamRowCount(media));
       return { connection: getConnection(), media: visible, state, ...(tab?.url ? { tabUrl: tab.url } : {}) } satisfies PopupState;
     }
+    case 'popupGroups': {
+      const tabId = await resolveTargetTabId(msg.tabId);
+      const [state, tab, hiddenIds] = await Promise.all([getState(), tabInfo(tabId), getHiddenGroups(tabId)]);
+      if (tabId >= 0 && tab?.url && isYouTubeUrl(tab.url) && youtubeVideoId(tab.url)) {
+        await refreshTabYouTube(tabId, tab.url, true);
+      }
+      const groups = tabId >= 0 ? await getTabGroups(tabId) : [];
+      const pageMeta = tabId >= 0 ? getTabPageMeta(tabId) : undefined;
+      const tabUrl = tab?.url || pageMeta?.url || '';
+      const pageTitle = pageMeta?.title || tab?.title || '';
+      const siteExcluded = isExcluded([tabUrl], state.settings.excludedSites);
+      const connection = getConnection();
+      if (tabId >= 0) setTabCount(tabId, Math.max(streamRowCount(await getTabMedia(tabId)), groups.length));
+      return {
+        groups,
+        hiddenIds,
+        tabId,
+        tabUrl,
+        pageTitle,
+        siteExcluded,
+        extensiveDetection: Boolean(state.extensiveDetection),
+        compactPopup: Boolean(state.compactPopup),
+        state,
+        connection,
+        ...(connection.appVersion ?? state.appVersion ? { appVersion: connection.appVersion ?? state.appVersion } : {}),
+      } satisfies PopupGroupsState;
+    }
+    case 'downloadGroupOption': {
+      const overrides =
+        msg.overrides ??
+        (msg.audioOnly !== undefined || msg.directFallback !== undefined
+          ? { audioOnly: msg.audioOnly, directFallback: msg.directFallback }
+          : undefined);
+      await downloadGroupOption(msg.tabId, msg.tabUrl, msg.option, msg.group, overrides);
+      return { ok: true } satisfies ActionResult;
+    }
+    case 'toggleSiteExcluded': {
+      const host = msg.host.trim().toLowerCase().replace(/^\*\./, '');
+      if (!host) return { ok: false, error: 'missing host' } satisfies ActionResult;
+      const cur = await getState();
+      const set = new Set(cur.settings.excludedSites);
+      const exclude = typeof msg.excluded === 'boolean' ? msg.excluded : !set.has(host);
+      if (exclude) set.add(host);
+      else set.delete(host);
+      const next = await updateState({
+        settings: { ...cur.settings, excludedSites: [...set] },
+        settingsSource: 'local',
+      });
+      if (exclude && msg.tabId !== undefined && msg.tabId >= 0) clearTab(msg.tabId);
+      return { ok: true, excluded: exclude, state: next };
+    }
+    case 'setExtensiveDetection': {
+      const enabled = Boolean(msg.enabled);
+      await updateState({ extensiveDetection: enabled });
+      const targetTabId = await resolveTargetTabId(msg.tabId);
+      if (targetTabId >= 0) {
+        api.tabs.sendMessage(targetTabId, { kind: 'setExtensive', extensive: enabled }).catch(() => {});
+      }
+      return { ok: true, extensiveDetection: enabled };
+    }
+    case 'setCompactPopup': {
+      const compact = Boolean(msg.compact);
+      await updateState({ compactPopup: compact });
+      return { ok: true, compactPopup: compact };
+    }
+    case 'rescanTab': {
+      const tabId = await resolveTargetTabId(msg.tabId);
+      if (tabId < 0) return { ok: false, error: 'no active tab' } satisfies ActionResult;
+      if (api.scripting?.executeScript) {
+        await api.scripting
+          .executeScript({
+            target: { tabId, allFrames: true },
+            world: 'MAIN' as chrome.scripting.ExecutionWorld,
+            func: () => window.dispatchEvent(new Event('prism:rescan')),
+          })
+          .catch(() => {});
+      }
+      const tab = await tabInfo(tabId);
+      if (tab?.url && isYouTubeUrl(tab.url) && youtubeVideoId(tab.url)) {
+        await refreshTabYouTube(tabId, tab.url, true);
+      }
+      return { ok: true } satisfies ActionResult;
+    }
+    case 'hideGroup': {
+      const cur = await getHiddenGroups(msg.tabId);
+      const next = cur.includes(msg.groupId) ? cur : [...cur, msg.groupId];
+      await setHiddenGroups(msg.tabId, next);
+      return { ok: true, hiddenIds: next };
+    }
+    case 'unhideAllGroups':
+      await setHiddenGroups(msg.tabId, []);
+      return { ok: true, hiddenIds: [] };
     case 'refreshStatus':
       try {
         const r = await native.request({ type: 'status' }, { noLaunch: true, timeoutMs: 2500 });
@@ -116,6 +323,7 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
       return { ok: true } satisfies ActionResult;
     case 'clearMedia':
       clearTab(msg.tabId);
+      await setHiddenGroups(msg.tabId, []);
       return { ok: true } satisfies ActionResult;
     case 'collect': {
       const count = await collectAndSend(msg.tabId, msg.mode, msg.frameId);
@@ -161,6 +369,9 @@ Object.assign(globalThis, {
     bypass,
     getConnection,
     getTabMedia,
+    getTabDetected,
+    getTabGroups,
+    clearStaleRules,
     collectAndSend,
     sendSingleLink,
     handleMenuClick,

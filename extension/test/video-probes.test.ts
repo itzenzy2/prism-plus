@@ -15,7 +15,11 @@ let media: MediaItem[] = [];
 const settings = { videoSites: ['youtube.com', 'instagram.com', 'facebook.com'], excludedSites: ['bank.example'] };
 vi.mock('../src/background/native', () => ({ native: { request: (msg: { type: string }) => request(msg) } }));
 vi.mock('../src/background/state', () => ({ getState: async () => ({ settings }) }));
-vi.mock('../src/background/sniffer', () => ({ getTabMedia: async () => media }));
+vi.mock('../src/background/sniffer', () => ({
+  getTabMedia: async () => media,
+  getTabDetected: async () => [],
+  refreshTabYouTube: async () => {},
+}));
 
 const { videoOptions } = await import('../src/background/video');
 const { cookieHeaderFor } = await import('../src/background/context');
@@ -62,5 +66,14 @@ describe('video button probes', () => {
   it('gives an account-locking site no cookies, not even the browser-sent ones', async () => {
     expect(await cookieHeaderFor('https://i.instagram.com/api/v1/x', false, 'sessionid=s1')).toBe('');
     expect(await cookieHeaderFor('https://www.example.com/a.mp4', false)).toBe('sessionid=s1');
+  });
+
+  it('returns instant YouTube ladder + audio options without calling probeVideo', async () => {
+    const res = await ask('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    expect(request).not.toHaveBeenCalled();
+    expect(res.source).toBe('probe');
+    expect(res.options.some((o) => o.formatId === 'v1080p' && o.maxHeight === 1080)).toBe(true);
+    expect(res.options.some((o) => o.formatId === 'a-m4a' && o.audioOnly)).toBe(true);
+    expect(res.options.some((o) => o.formatId === 'a-mp3' && o.audioOnly)).toBe(true);
   });
 });

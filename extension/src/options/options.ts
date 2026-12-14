@@ -1,16 +1,16 @@
-import { localizeDocument, t } from '../shared/i18n';
 import { api, sendInternal } from '../shared/api';
+import { localizeDocument, t } from '../shared/i18n';
 import { prismMark } from '../shared/icons';
 import type { CaptureSettings } from '../shared/protocol';
 import { DEFAULT_SETTINGS, STATE_KEY, type StoredState, normalizeState } from '../shared/settings';
 
-localizeDocument();
+if (api?.runtime?.id && api.i18n) localizeDocument();
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const form = $<HTMLFormElement>('form');
 const status = $<HTMLSpanElement>('status');
 
-$('mark').innerHTML = prismMark(40);
+$('mark').innerHTML = prismMark(26);
 
 function setStatus(text: string, kind: '' | 'ok' | 'bad' = ''): void {
   status.textContent = text;
@@ -19,8 +19,11 @@ function setStatus(text: string, kind: '' | 'ok' | 'bad' = ''): void {
 
 function fill(s: CaptureSettings, st?: StoredState): void {
   $<HTMLInputElement>('captureEnabled').checked = s.captureEnabled;
+  $<HTMLInputElement>('extensiveDetection').checked = Boolean(st?.extensiveDetection);
+  $<HTMLInputElement>('compactPopup').checked = Boolean(st?.compactPopup);
   $<HTMLInputElement>('showVideoButton').checked = s.showVideoButton;
   $<HTMLInputElement>('compactVideoButton').checked = s.videoButtonStyle === 'compact';
+  $<HTMLInputElement>('videoMinDurationSecs').value = String(s.videoMinDurationSecs ?? 0);
   $<HTMLSelectElement>('bypassKey').value = s.bypassKey;
   $<HTMLTextAreaElement>('extensions').value = s.extensions.join(' ');
   $<HTMLTextAreaElement>('mimeTypes').value = s.mimeTypes.join('\n');
@@ -41,6 +44,7 @@ function read(): Partial<CaptureSettings> {
     captureEnabled: $<HTMLInputElement>('captureEnabled').checked,
     showVideoButton: $<HTMLInputElement>('showVideoButton').checked,
     videoButtonStyle: $<HTMLInputElement>('compactVideoButton').checked ? 'compact' : 'full',
+    videoMinDurationSecs: Math.max(0, Math.floor(Number($<HTMLInputElement>('videoMinDurationSecs').value) || 0)),
     bypassKey: $<HTMLSelectElement>('bypassKey').value as CaptureSettings['bypassKey'],
     extensions: $<HTMLTextAreaElement>('extensions').value.split(/[\s,;]+/).filter(Boolean),
     mimeTypes: lines('mimeTypes'),
@@ -51,6 +55,7 @@ function read(): Partial<CaptureSettings> {
 }
 
 async function load(): Promise<void> {
+  if (!api?.storage?.local) return;
   const r = await api.storage.local.get(STATE_KEY);
   const st = normalizeState(r[STATE_KEY]);
   fill(st.settings, st);
@@ -58,15 +63,23 @@ async function load(): Promise<void> {
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
-  const r = await sendInternal<{ ok: boolean; state?: StoredState; error?: string }>({ kind: 'saveSettings', settings: read() });
+  const extensive = $<HTMLInputElement>('extensiveDetection').checked;
+  const compact = $<HTMLInputElement>('compactPopup').checked;
+  const [r] = await Promise.all([
+    sendInternal<{ ok: boolean; state?: StoredState; error?: string }>({ kind: 'saveSettings', settings: read() }),
+    sendInternal({ kind: 'setExtensiveDetection', enabled: extensive }),
+    sendInternal({ kind: 'setCompactPopup', compact }),
+  ]);
   if (r?.ok && r.state) {
-    fill(r.state.settings, r.state);
+    fill(r.state.settings, { ...r.state, extensiveDetection: extensive, compactPopup: compact });
     setStatus(t('saved'), 'ok');
   } else setStatus(r?.error ?? t('couldNotSave'), 'bad');
 });
 
 $('reset').addEventListener('click', () => {
   fill(DEFAULT_SETTINGS);
+  $<HTMLInputElement>('extensiveDetection').checked = false;
+  $<HTMLInputElement>('compactPopup').checked = false;
   setStatus(t('defaultsRestored'));
 });
 

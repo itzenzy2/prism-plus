@@ -1423,6 +1423,7 @@ impl Core {
             "bypassKey": s.capture.bypass_key,
             "showVideoButton": s.capture.video_button,
             "videoButtonStyle": s.capture.video_button_style,
+            "videoMinDurationSecs": s.capture.video_min_duration_secs,
             "videoSites": VIDEO_SITES,
         })
     }
@@ -1761,32 +1762,121 @@ impl Core {
                 let Some(page_url) = s("pageUrl") else {
                     return fail("bad_request", "missing pageUrl".into());
                 };
+                let max_height = msg
+                    .get("maxHeight")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok());
+                let portrait = msg
+                    .get("portrait")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let audio_only = msg
+                    .get("audioOnly")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let subtitle_url = msg
+                    .get("subtitleUrl")
+                    .and_then(|v| v.as_str())
+                    .filter(|u| !u.trim().is_empty())
+                    .map(str::to_string);
+                if let Some(sub_url) = subtitle_url {
+                    let sub_ext = url::Url::parse(&sub_url)
+                        .ok()
+                        .and_then(|u| {
+                            std::path::Path::new(u.path())
+                                .extension()
+                                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                                .filter(|e| {
+                                    matches!(
+                                        e.as_str(),
+                                        "vtt" | "srt" | "ass" | "ssa" | "ttml" | "xml"
+                                    )
+                                })
+                                .or_else(|| {
+                                    u.query_pairs()
+                                        .find(|(k, _)| k == "fmt")
+                                        .map(|(_, v)| v.to_ascii_lowercase())
+                                        .filter(|e| {
+                                            matches!(
+                                                e.as_str(),
+                                                "vtt" | "srt" | "ass" | "ssa" | "ttml" | "xml"
+                                            )
+                                        })
+                                })
+                        })
+                        .unwrap_or_else(|| "vtt".into());
+                    let file_name = s("filename").or_else(|| {
+                        s("title").and_then(|t| name_stem(&t)).map(|stem| {
+                            if let Some(lang) = s("subtitleLang").or_else(|| s("lang")) {
+                                format!("{stem}.{}.{sub_ext}", super::sanitize_name(&lang))
+                            } else {
+                                format!("{stem}.{sub_ext}")
+                            }
+                        })
+                    });
+                    let n = NewItem {
+                        url: sub_url,
+                        kind: Some(ItemKind::Http),
+                        file_name,
+                        referer: Some(page_url),
+                        cookies: s("cookies"),
+                        user_agent: s("userAgent"),
+                        conflict: Some(ConflictAction::Rename),
+                        ..Default::default()
+                    };
+                    let settings = self.settings();
+                    if settings.general.show_capture_dialog {
+                        let info = self.capture_probed(n, CaptureSource::Browser, None, None);
+                        return serde_json::json!({"ok": true, "accepted": true, "downloadId": info.id});
+                    }
+                    let mode = if settings.downloads.auto_start {
+                        StartMode::Now
+                    } else {
+                        StartMode::Later
+                    };
+                    return match self.add_items(vec![n], mode) {
+                        Ok(items) => {
+                            serde_json::json!({"ok": true, "accepted": true, "downloadId": items.first().map(|i| i.id.clone())})
+                        }
+                        Err(e) => fail("app_error", e.to_string()),
+                    };
+                }
                 let streams: Vec<serde_json::Value> = msg
                     .get("streams")
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
-                // A format picked in the in-page menu: start right away using the cached probe.
-                if let Some(format_id) = s("formatId") {
+                let format_id = s("formatId");
+                // A format picked in the in-page menu (or an instant quality hint): start right
+                // away using the cached probe if present, else pass a structured hint for VideoJob.
+                if format_id.is_some() || max_height.is_some() || audio_only {
+                    let canonical = jobs::canonical_probe_key(&page_url);
                     let cached = {
                         let mut st = self.0.state.lock();
                         st.video_probes
                             .retain(|_, (t, _)| t.elapsed() < jobs::PROBE_KEEP);
-                        st.video_probes.get(&page_url).map(|(_, p)| p.clone())
+                        st.video_probes
+                            .get(&canonical)
+                            .or_else(|| st.video_probes.get(&page_url))
+                            .map(|(_, p)| p.clone())
                     }
                     .map(|p| jobs::current_choices(self, p));
+                    let hint = serde_json::json!({
+                        "id": format_id,
+                        "maxHeight": max_height,
+                        "portrait": portrait,
+                        "audioOnly": audio_only,
+                    });
+                    let settings = self.settings();
                     let choice = cached
                         .as_ref()
                         .and_then(|p| p.get("choices"))
-                        .and_then(|c| c.as_array())
                         .and_then(|c| {
-                            c.iter()
-                                .find(|c| {
-                                    c.get("id").and_then(|v| v.as_str()) == Some(format_id.as_str())
-                                })
-                                .cloned()
+                            serde_json::from_value::<Vec<prism_video::Choice>>(c.clone()).ok()
                         })
-                        .unwrap_or_else(|| serde_json::json!({"id": format_id}));
+                        .and_then(|choices| jobs::pick_choice(&choices, Some(&hint), &settings))
+                        .and_then(|c| serde_json::to_value(c).ok())
+                        .unwrap_or(hint);
                     let info = cached.unwrap_or_default();
                     let title = s("title")
                         .or_else(|| info.get("title").and_then(|v| v.as_str()).map(String::from));
@@ -1796,17 +1886,19 @@ impl Core {
                         .map(String::from);
                     let duration = info.get("duration").and_then(|v| v.as_f64());
                     let context = serde_json::json!({"cookies": s("cookies"), "userAgent": s("userAgent"), "referer": page_url});
-                    let settings = self.settings();
                     // With the confirmation on: the Download video window with this quality
                     // picked — "Only a part", the folder and the other options are there, and
                     // the qualities show at once (the menu's probe is kept). It brings the tab's
                     // session along for its probe and the download.
                     if settings.general.show_capture_dialog {
+                        let preselected = format_id.or_else(|| {
+                            choice.get("id").and_then(|v| v.as_str()).map(String::from)
+                        });
                         let v = self.open_video_with(
                             page_url,
                             title,
                             Vec::new(),
-                            Some(format_id),
+                            preselected,
                             Some(BrowserSession {
                                 cookies: s("cookies"),
                                 user_agent: s("userAgent"),
@@ -3167,6 +3259,98 @@ mod file_name_tests {
         core.update_settings(&json!({"capture": {"browserSession": "off"}}))
             .unwrap();
         assert!(!core.session_allowed(&at("https://cdn.example.com/f")));
+        core.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn capture_rules_includes_video_min_duration_and_cws_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_in(tmp.path()).await;
+        core.update_settings(&json!({"capture": {"videoMinDurationSecs": 45}}))
+            .unwrap();
+        let rules = core.capture_rules();
+        assert_eq!(rules["videoMinDurationSecs"], 45);
+        for field in [
+            "captureEnabled",
+            "extensions",
+            "mimeTypes",
+            "excludedSites",
+            "minSize",
+            "bypassKey",
+            "showVideoButton",
+            "videoButtonStyle",
+            "videoSites",
+        ] {
+            assert!(rules.get(field).is_some(), "missing CWS field {field}: {rules}");
+        }
+        core.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn video_message_supports_instant_hints_and_subtitles_while_staying_cws_compatible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_in(tmp.path()).await;
+        core.update_settings(&json!({
+            "general": {"showCaptureDialog": false},
+            "downloads": {"autoStart": false}
+        }))
+        .unwrap();
+
+        // Stock CWS "video" message without new optional fields behaves identically.
+        let cws = core
+            .handle_message(json!({
+                "type": "video",
+                "pageUrl": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+                "title": "Big Buck Bunny",
+                "formatId": "v1080p",
+                "cookies": "PREF=1",
+                "userAgent": "TestUA/1.0"
+            }))
+            .await;
+        assert_eq!(cws["ok"], true, "{cws}");
+        assert_eq!(cws["accepted"], true, "{cws}");
+        let cws_id = cws["downloadId"].as_str().unwrap().to_string();
+        let cws_item = core.item(&cws_id).unwrap();
+        assert_eq!(cws_item.kind, ItemKind::Video);
+        assert_eq!(cws_item.category, "video");
+        assert_eq!(cws_item.request.as_ref().unwrap()["choice"]["id"], "v1080p");
+
+        // Instant YouTube audio hint without prior probe sets music category and .m4a ext.
+        let audio = core
+            .handle_message(json!({
+                "type": "video",
+                "pageUrl": "https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=15",
+                "title": "Big Buck Bunny",
+                "formatId": "a-m4a",
+                "audioOnly": true
+            }))
+            .await;
+        assert_eq!(audio["ok"], true, "{audio}");
+        let audio_id = audio["downloadId"].as_str().unwrap().to_string();
+        let audio_item = core.item(&audio_id).unwrap();
+        assert_eq!(audio_item.kind, ItemKind::Video);
+        assert_eq!(audio_item.category, "music");
+        assert!(audio_item.file_name.ends_with(".m4a"), "{}", audio_item.file_name);
+        assert_eq!(audio_item.request.as_ref().unwrap()["choice"]["audioOnly"], true);
+
+        // Standalone subtitle download queues as direct ItemKind::Http with page session.
+        let sub = core
+            .handle_message(json!({
+                "type": "video",
+                "pageUrl": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+                "title": "Big Buck Bunny",
+                "subtitleUrl": "https://www.youtube.com/api/timedtext?v=aqz-KE-bpKQ&lang=en&fmt=vtt",
+                "cookies": "PREF=1",
+                "userAgent": "TestUA/1.0"
+            }))
+            .await;
+        assert_eq!(sub["ok"], true, "{sub}");
+        let sub_id = sub["downloadId"].as_str().unwrap().to_string();
+        let sub_item = core.item(&sub_id).unwrap();
+        assert_eq!(sub_item.kind, ItemKind::Http);
+        assert_eq!(sub_item.referer.as_deref(), Some("https://www.youtube.com/watch?v=aqz-KE-bpKQ"));
+        assert!(sub_item.file_name.ends_with(".vtt"), "{}", sub_item.file_name);
+
         core.shutdown().await;
     }
 }

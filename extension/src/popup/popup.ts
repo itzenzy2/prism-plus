@@ -1,250 +1,1258 @@
-import { setDocumentLanguage, t } from '../shared/i18n';
 import { api, sendInternal } from '../shared/api';
+import { setDocumentLanguage, t } from '../shared/i18n';
 import { icons, prismMark } from '../shared/icons';
-import { type MediaItem, type StreamFamily, groupStreams, humanSize, variantLabel } from '../shared/media';
-import type { ActionResult, ConnectionInfo, PopupState } from '../shared/messages';
+import {
+  ALL_FILTER_TYPES,
+  DEFAULT_FILTERS,
+  type FilterState,
+  type FilterType,
+  type MediaGroup,
+  type MediaOption,
+  type SortMode,
+  defaultOptionId,
+  filterGroups,
+  formatDuration,
+  groupDetections,
+  hostOf,
+  maxGroupHeight,
+  optionSizeLabel,
+} from '../shared/moss';
+import type { ActionResult, ConnectionInfo, PopupGroupsState } from '../shared/messages';
 import type { BatchKind } from '../shared/protocol';
+import { defaultState } from '../shared/settings';
 
-setDocumentLanguage();
+if (api?.runtime?.id && api.i18n) setDocumentLanguage();
 
+const IS_DEMO = new URLSearchParams(location.search).has('demo');
 const app = document.getElementById('app')!;
+
 let tabId = -1;
-let state: PopupState | null = null;
+let state: PopupGroupsState | null = null;
 let busy = false;
-/** The rendition picked in each stream's row (by family key); the best one otherwise. */
+let searchQuery = '';
+let filters: FilterState = { ...DEFAULT_FILTERS, types: [...DEFAULT_FILTERS.types] };
+let filterPanelOpen = false;
+let noiseOpen = false;
+let openMenuGroupId: string | null = null;
+
+/** Remembered option ID per group.id so quality selection persists across refreshes. */
 const chosen = new Map<string, string>();
+
+/** Delayed Clear commit state (3-second undo window). */
+let pendingClear: { timer: ReturnType<typeof setTimeout>; groups: MediaGroup[] } | null = null;
+let toastUndoAction: (() => void) | null = null;
+
+/* ------------------------------ Utilities ------------------------------ */
 
 function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 }
 
-function toast(text: string, bad = false): void {
-  let t = document.querySelector<HTMLDivElement>('.toast');
-  if (!t) {
-    t = document.createElement('div');
-    t.className = 'toast glass';
-    t.setAttribute('role', 'status');
-    document.body.append(t);
+function isRestrictedUrl(url: string): boolean {
+  if (!url || IS_DEMO) return false;
+  return /^(chrome|edge|about|moz-extension|chrome-extension|view-source|devtools):/i.test(url);
+}
+
+function filtersAreDefault(): boolean {
+  return (
+    filters.types.length === ALL_FILTER_TYPES.length &&
+    filters.minHeight === 0 &&
+    filters.sort === 'newest'
+  );
+}
+
+function chosenOptionFor(group: MediaGroup): MediaOption | undefined {
+  const pickedId = chosen.get(group.id);
+  if (pickedId) {
+    const match = group.options.find((o) => o.id === pickedId);
+    if (match) return match;
   }
-  t.textContent = text;
-  t.classList.toggle('bad', bad);
-  t.classList.add('show');
-  clearTimeout(Number(t.dataset.timer));
-  t.dataset.timer = String(setTimeout(() => t!.classList.remove('show'), 2200));
+  const defId = defaultOptionId(group);
+  return group.options.find((o) => o.id === defId) ?? group.options[0];
 }
 
-function chip(c: ConnectionInfo): string {
-  if (c.state === 'connected') return `<span class="chip ok" id="conn" data-state="connected"><span class="dot"></span>${t('connected')}${c.appVersion ? ` · v${esc(c.appVersion)}` : ''}</span>`;
-  if (c.state === 'unknown') return `<span class="chip unknown" id="conn" data-state="unknown"><span class="dot"></span>${t('checking')}</span>`;
-  return `<span class="chip bad" id="conn" data-state="${c.state}"><span class="dot"></span>${t('notConnected')}</span>`;
+function applyCompactAttr(compact: boolean): void {
+  if (compact) document.documentElement.dataset.compact = 'true';
+  else delete document.documentElement.dataset.compact;
 }
 
-function alertCard(c: ConnectionInfo): string {
+/* ------------------------------ Toast ---------------------------------- */
+
+function dismissToast(): void {
+  const el = document.getElementById('toast');
+  if (!el) return;
+  clearTimeout(Number(el.dataset.timer));
+  el.classList.remove('show');
+  toastUndoAction = null;
+}
+
+function toast(text: string, opts?: { bad?: boolean; undoLabel?: string; onUndo?: () => void; durationMs?: number }): void {
+  let el = document.getElementById('toast') as HTMLDivElement | null;
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'toast';
+    el.className = 'toast';
+    el.setAttribute('role', 'status');
+    document.body.append(el);
+  }
+  clearTimeout(Number(el.dataset.timer));
+  toastUndoAction = opts?.onUndo ?? null;
+  el.innerHTML = `<span class="toast-msg">${esc(text)}</span>${
+    opts?.onUndo ? `<button type="button" class="toast-undo" data-toast-undo="1">${esc(opts.undoLabel ?? 'Undo')}</button>` : ''
+  }`;
+  el.classList.toggle('bad', Boolean(opts?.bad));
+  el.classList.add('show');
+  const ms = opts?.durationMs ?? (opts?.onUndo ? 3000 : 2200);
+  el.dataset.timer = String(setTimeout(dismissToast, ms));
+}
+
+document.addEventListener('click', (e) => {
+  const undoBtn = (e.target as HTMLElement).closest<HTMLElement>('[data-toast-undo]');
+  if (undoBtn && toastUndoAction) {
+    const fn = toastUndoAction;
+    dismissToast();
+    fn();
+  }
+});
+
+/* ------------------------------ Formatting ----------------------------- */
+
+function connectionChipHtml(c: ConnectionInfo, versionFallback?: string): string {
+  const ver = c.appVersion || versionFallback;
+  if (c.state === 'connected') {
+    return `<span class="chip ok tnum" id="conn" data-state="connected"><span class="dot"></span>${esc(t('connected'))}${ver ? ` · v${esc(ver)}` : ''}</span>`;
+  }
+  if (c.state === 'unknown') {
+    return `<span class="chip unknown" id="conn" data-state="unknown"><span class="dot"></span>${esc(t('checking'))}</span>`;
+  }
+  return `<span class="chip bad" id="conn" data-state="${esc(c.state)}"><span class="dot"></span>Prism Plus off</span>`;
+}
+
+function alertCardHtml(c: ConnectionInfo): string {
   if (c.state === 'connected' || c.state === 'unknown') return '';
   const missing = c.state === 'host_missing';
-  const title = missing ? t('integrationMissing') : t('prismUnreachable');
+  const title = missing ? t('integrationMissing') : 'Prism Plus isn’t reachable';
   const hint = missing
-    ? t('repairHint')
-    : t('startOrRepairHint');
-  return `<section class="alert glass" id="fix">
-    <span class="ic">${icons.alert(18)}</span><b>${title}</b>
-    <p>${hint}${c.error ? `<br><span class="small">${esc(t('details', c.error))}</span>` : ''}</p>
+    ? 'Open Prism Plus › Settings › Browser integration and click Repair. Direct files and subtitles still download via browser fallback.'
+    : 'Start Prism Plus, or repair browser integration in Settings. Direct files and subtitles still download via browser fallback.';
+  return `<section class="alert card" id="fix">
+    <span class="ic">${icons.alert(18)}</span><b>${esc(title)}</b>
+    <p>${esc(hint)}${c.error ? `<br><span class="small">${esc(t('details', c.error))}</span>` : ''}</p>
     <div class="actions">
-      ${missing ? '' : `<button class="btn primary" data-act="launch">${icons.external(14)}${t('startPrism')}</button>`}
-      <button class="btn" data-act="retry">${icons.refresh(14)}${t('retry')}</button>
+      ${missing ? '' : `<button type="button" class="btn primary sm" data-act="launch">${icons.external(13)}Start Prism</button>`}
+      <button type="button" class="btn sm" data-act="retry">${icons.refresh(13)}${esc(t('retry'))}</button>
     </div>
   </section>`;
 }
 
-function kindIcon(m: MediaItem): string {
-  if (m.kind === 'audio') return icons.audio(16);
-  if (m.kind === 'hls' || m.kind === 'dash') return icons.stream(16);
-  return icons.film(16);
-}
-
-function mediaMeta(m: MediaItem, picker = false): string {
-  const kind = m.kind === 'hls' ? 'HLS' : m.kind === 'dash' ? 'DASH' : m.mime || (m.kind === 'audio' ? t('audio') : t('video'));
-  // With a quality picker next to it, the picker says the quality and size.
-  return picker ? kind : [kind, m.quality, humanSize(m.size)].filter(Boolean).join(' · ');
-}
-
-function chosenOf(g: StreamFamily): MediaItem {
-  return g.ordered.find((m) => m.key === chosen.get(g.key)) ?? g.primary;
-}
-
-/** One row per stream (#230); a stream seen in several qualities gets a picker. */
-function mediaRow(g: StreamFamily): string {
-  const m = chosenOf(g);
-  const picker =
-    g.ordered.length > 1
-      ? `<select class="variant" data-fam="${esc(g.key)}" aria-label="${esc(t('quality'))}" title="${esc(t('quality'))}">${g.ordered
-          .map((v) => `<option value="${esc(v.key)}"${v === m ? ' selected' : ''}>${esc([variantLabel(v), humanSize(v.size)].filter(Boolean).join(' · '))}</option>`)
-          .join('')}</select>`
-      : '';
-  return `<div class="media" data-key="${esc(m.key)}">
-    <span class="kind">${kindIcon(m)}</span>
-    <span class="tx"><span class="name" title="${esc(m.url)}">${esc(m.name)}</span><span class="meta${picker ? ' has-variant' : ''}"><span>${esc(mediaMeta(m, !!picker))}</span>${picker}</span></span>
-    <button class="btn" data-act="media" data-key="${esc(m.key)}">${icons.download(14)}${t('download')}</button>
-  </div>`;
-}
-
-function mediaSection(media: MediaItem[]): string {
-  const groups = groupStreams(media);
-  return `<h2>${t('mediaOnPage')} <span class="count" id="media-count">${groups.length}</span>${
-    groups.length ? `<span class="spacer"></span><button class="btn ghost small" data-act="clear" title="${esc(t('clearMediaHint'))}">${t('clearMedia')}</button>` : ''
-  }</h2>
-      <div class="list" id="media">${
-        groups.length ? groups.map(mediaRow).join('') : `<div class="empty"><b>${t('noMedia')}</b>${t('playMediaHint')}</div>`
-      }</div>`;
-}
-
-function render(): void {
-  if (!state) return;
-  const { connection, media, state: st } = state;
-  const capturing = st.settings.captureEnabled && !st.paused;
-  app.innerHTML = `
-    <header class="top">
-      <span class="tile">${prismMark(24)}</span>
-      <div class="brand"><b>Prism</b><span class="muted">${t('downloadManager')}</span></div>
-      ${chip(connection)}
-    </header>
-    ${alertCard(connection)}
-    <section class="row glass">
-      <div class="tx"><b>${t('captureDownloads')}</b><span>${
-        !st.settings.captureEnabled ? t('disabledInSettings') : st.paused ? t('capturePaused') : t('matchingOpenInPrism')
-      }</span></div>
-      <label class="switch" title="${t('pauseCapture')}"><input type="checkbox" id="capture" ${capturing ? 'checked' : ''} ${
-        st.settings.captureEnabled ? '' : 'disabled'
-      } aria-label="${t('captureDownloads')}"><span></span></label>
-    </section>
-    <section class="section glass" id="media-section">${mediaSection(media)}</section>
-    <section class="grab">
-      <button class="btn" data-act="collect" data-mode="links">${icons.link(18)}${t('allLinks')}</button>
-      <button class="btn" data-act="collect" data-mode="images">${icons.image(18)}${t('allImages')}</button>
-      <button class="btn" data-act="collect" data-mode="videos">${icons.film(18)}${t('allVideos')}</button>
-    </section>
-    <footer class="foot">
-      <button class="btn ghost" data-act="open">${prismMark(16)}${t('openPrism')}</button>
-      <span class="spacer"></span>
-      <button class="btn ghost icon" data-act="options" title="${t('options')}" aria-label="${t('options')}">${icons.gear(16)}</button>
-    </footer>`;
-}
-
-async function load(): Promise<void> {
-  const s = await sendInternal<PopupState>({ kind: 'popupState', tabId });
-  if (s) {
-    state = s;
-    render();
+function bucketLabel(group: MediaGroup): string {
+  if (group.primary.youtube) return 'YouTube';
+  switch (group.bucket) {
+    case 'hls':
+      return 'HLS';
+    case 'dash':
+      return 'DASH';
+    case 'audio':
+      return 'Audio';
+    case 'subtitles':
+      return 'Subtitles';
+    default: {
+      try {
+        const path = new URL(group.primary.url).pathname;
+        const ext = path.split('.').pop()?.toUpperCase();
+        if (ext && ext.length <= 5 && /^[A-Z0-9]+$/.test(ext)) return ext;
+      } catch {
+        /* ignore */
+      }
+      return 'MP4';
+    }
   }
 }
 
-/** Only the media list again: the rest of the popup (and what has focus there) stays. */
-function renderMedia(): void {
-  const section = document.getElementById('media-section');
-  if (!state || !section) return render();
-  section.innerHTML = mediaSection(state.media);
+function groupKindIcon(group: MediaGroup): string {
+  if (group.bucket === 'audio') return icons.audio(16);
+  if (group.bucket === 'subtitles') return icons.subtitles(16);
+  if (group.bucket === 'hls' || group.bucket === 'dash') return icons.stream(16);
+  return icons.film(16);
 }
 
-/** The page found more media, or moved on: the list follows (several arrivals, one refresh). */
+function formatOptionLabel(opt: MediaOption): string {
+  const size = optionSizeLabel(opt);
+  if (opt.role === 'video') {
+    const res = opt.height ? `${opt.height}p` : opt.label || 'Best';
+    const fps = opt.fps && opt.fps >= 50 ? `${Math.round(opt.fps)}` : '';
+    return [`${res}${fps}`, size].filter(Boolean).join(' · ');
+  }
+  if (opt.role === 'audio') {
+    const base = opt.label || 'Audio';
+    const lang = opt.lang && !base.toLowerCase().includes(opt.lang.toLowerCase()) ? `${base} (${opt.lang})` : base;
+    return [lang, size].filter(Boolean).join(' · ');
+  }
+  const base = opt.label || opt.lang || 'Subtitles';
+  return opt.lang && !base.toLowerCase().includes(opt.lang.toLowerCase()) ? `${base} (${opt.lang})` : base;
+}
+
+function renderOptionsHtml(group: MediaGroup, picked?: MediaOption): string {
+  const videos = group.options.filter((o) => o.role === 'video');
+  const audios = group.options.filter((o) => o.role === 'audio');
+  const subs = group.options.filter((o) => o.role === 'subtitles');
+  const optTag = (o: MediaOption) =>
+    `<option value="${esc(o.id)}"${o.id === picked?.id ? ' selected' : ''}>${esc(formatOptionLabel(o))}</option>`;
+
+  const parts: string[] = [];
+  if (videos.length) parts.push(`<optgroup label="Video">${videos.map(optTag).join('')}</optgroup>`);
+  if (audios.length) parts.push(`<optgroup label="Audio">${audios.map(optTag).join('')}</optgroup>`);
+  if (subs.length) parts.push(`<optgroup label="Subtitles">${subs.map(optTag).join('')}</optgroup>`);
+  return parts.join('');
+}
+
+function mediaCardHtml(group: MediaGroup): string {
+  const picked = chosenOptionFor(group);
+  const durBadge = group.isLive
+    ? `<span class="thumb-badge is-live tnum">LIVE</span>`
+    : group.duration && group.duration > 0
+      ? `<span class="thumb-badge tnum">${esc(formatDuration(group.duration))}</span>`
+      : '';
+  const thumbHtml = group.thumbnail
+    ? `<img class="thumb-img" src="${esc(group.thumbnail)}" alt="" referrerpolicy="no-referrer" loading="lazy" /><span class="thumb-fallback" hidden>${groupKindIcon(group)}</span>`
+    : `<span class="thumb-fallback">${groupKindIcon(group)}</span>`;
+
+  const maxH = maxGroupHeight(group);
+  const trackBits: string[] = [];
+  if (maxH > 0) trackBits.push(`${maxH}p`);
+  if (group.options.length > 1) trackBits.push(`${group.options.length} tracks`);
+  else if (group.host) trackBits.push(group.host);
+  const detailText = trackBits.join(' · ');
+
+  const dlLabel = group.drm ? 'DRM' : picked?.role === 'subtitles' ? 'Save' : t('download');
+  const dlDisabled = group.drm ? ' disabled title="Protected by DRM"' : '';
+  const singleOption = group.options.length <= 1;
+
+  return `<article class="media" data-group="${esc(group.id)}">
+    <div class="thumb">${thumbHtml}${durBadge}</div>
+    <div class="media-body">
+      <div class="media-head">
+        <span class="name" title="${esc(group.title)}">${esc(group.title)}</span>
+      </div>
+      <div class="meta-row">
+        <span class="pill-type">${esc(bucketLabel(group))}</span>
+        ${group.drm ? '<span class="pill-drm">DRM</span>' : ''}
+        ${detailText ? `<span class="meta-detail tnum">${esc(detailText)}</span>` : ''}
+      </div>
+      <div class="controls-row">
+        <select class="variant tnum" data-group="${esc(group.id)}" aria-label="${esc(t('quality'))}"${singleOption && group.options.length === 0 ? ' disabled' : ''}>
+          ${group.options.length ? renderOptionsHtml(group, picked) : '<option>Default</option>'}
+        </select>
+        <button type="button" class="btn primary sm dl-btn" data-act="media" data-group="${esc(group.id)}"${dlDisabled}>${icons.download(13)}${esc(dlLabel)}</button>
+        <button type="button" class="btn icon sm more-btn" data-act="menu" data-group="${esc(group.id)}" aria-haspopup="menu" aria-expanded="${openMenuGroupId === group.id ? 'true' : 'false'}" title="More actions" aria-label="More actions">${icons.more(14)}</button>
+      </div>
+    </div>
+  </article>`;
+}
+
+/* ------------------------------ Shell & Partial Renders ---------------- */
+
+function renderShell(): void {
+  if (!state) return;
+  applyCompactAttr(state.compactPopup);
+  const host = hostOf(state.tabUrl);
+
+  app.innerHTML = `
+    <header class="top" id="hdr-slot"></header>
+    <section class="toolbar card" id="toolbar-slot"></section>
+    <div id="alert-slot"></div>
+    <section class="section card" id="media-section">
+      <div class="search-bar" id="search-bar">
+        <div class="search-wrap">
+          <span class="search-ic">${icons.search(14)}</span>
+          <input type="search" id="search-input" class="search-input" placeholder="Search media, title, URL…" aria-label="Search detected media" autocomplete="off" spellcheck="false" />
+          <button type="button" id="search-clear" class="search-clear" title="Clear search" aria-label="Clear search" hidden>${icons.x(12)}</button>
+        </div>
+        <button type="button" id="filter-btn" class="btn icon sm filter-btn" data-act="toggle-filter" title="Filter & sort" aria-label="Filter and sort" aria-expanded="false">
+          ${icons.filter(14)}
+          <span class="filter-dot" id="filter-dot" hidden></span>
+        </button>
+        <span class="count-badge tnum" id="media-count">0</span>
+        <button type="button" id="clear-btn" class="btn ghost sm" data-act="clear" title="${esc(t('clearMediaHint'))}">${esc(t('clearMedia'))}</button>
+      </div>
+      <div class="filter-panel" id="filter-panel" hidden></div>
+      <div id="media-list-slot"></div>
+    </section>
+    <section class="grab" aria-label="Page collector">
+      <button type="button" class="btn" data-act="collect" data-mode="links">${icons.link(14)}${esc(t('allLinks'))}</button>
+      <button type="button" class="btn" data-act="collect" data-mode="images">${icons.image(14)}${esc(t('allImages'))}</button>
+      <button type="button" class="btn" data-act="collect" data-mode="videos">${icons.film(14)}${esc(t('allVideos'))}</button>
+    </section>
+    <footer class="foot">
+      <button type="button" class="btn ghost sm" data-act="open">${prismMark(15)}Open Prism Plus</button>
+      <span class="spacer"></span>
+      <button type="button" class="btn ghost icon sm" data-act="options" title="${esc(t('options'))}" aria-label="${esc(t('options'))}">${icons.gear(15)}</button>
+    </footer>
+    <div id="split-menu" class="split-menu" role="menu" hidden></div>
+  `;
+
+  // Wire thumbnail error fallback via capture-phase listener (MV3 CSP forbids inline onerror).
+  app.addEventListener(
+    'error',
+    (e) => {
+      const target = e.target;
+      if (target instanceof HTMLImageElement && target.classList.contains('thumb-img')) {
+        target.hidden = true;
+        const fallback = target.nextElementSibling as HTMLElement | null;
+        if (fallback) fallback.hidden = false;
+      }
+    },
+    true,
+  );
+
+  const searchInput = document.getElementById('search-input') as HTMLInputElement;
+  const searchClear = document.getElementById('search-clear') as HTMLButtonElement;
+  searchInput.value = searchQuery;
+  searchClear.hidden = !searchQuery;
+
+  searchInput.addEventListener('input', () => {
+    searchQuery = searchInput.value;
+    searchClear.hidden = !searchQuery;
+    renderMediaList();
+  });
+
+  searchClear.addEventListener('click', () => {
+    searchQuery = '';
+    searchInput.value = '';
+    searchClear.hidden = true;
+    searchInput.focus();
+    renderMediaList();
+  });
+
+  if (host) {
+    const sub = document.querySelector<HTMLElement>('.brand-sub');
+    if (sub) sub.textContent = host;
+  }
+
+  renderHeader();
+  renderToolbar();
+  renderAlert();
+  renderFilterPanel();
+  renderMediaList();
+}
+
+function renderHeader(): void {
+  const hdr = document.getElementById('hdr-slot');
+  if (!hdr || !state) return;
+  const host = hostOf(state.tabUrl);
+  hdr.innerHTML = `
+    <span class="tile">${prismMark(20)}</span>
+    <div class="brand">
+      <span class="brand-title">Prism Plus</span>
+      <span class="brand-sub">${esc(host || t('downloadManager'))}</span>
+    </div>
+    ${connectionChipHtml(state.connection, state.appVersion)}
+  `;
+}
+
+function renderToolbar(): void {
+  const bar = document.getElementById('toolbar-slot');
+  if (!bar || !state) return;
+  const st = state.state;
+  const capturing = st.settings.captureEnabled && !st.paused;
+  const captureText = !st.settings.captureEnabled ? 'Capture disabled' : st.paused ? 'Capture paused' : 'Capture on';
+  const host = hostOf(state.tabUrl);
+  const canExclude = Boolean(host) && !isRestrictedUrl(state.tabUrl);
+
+  bar.innerHTML = `
+    <label class="capture-pill" title="${esc(t('pauseCapture'))}">
+      <span class="switch">
+        <input type="checkbox" id="capture" ${capturing ? 'checked' : ''} ${st.settings.captureEnabled ? '' : 'disabled'} aria-label="${esc(t('captureDownloads'))}" />
+        <span></span>
+      </span>
+      <span class="capture-label${capturing ? '' : ' is-muted'}">${esc(captureText)}</span>
+    </label>
+    <div class="tool-actions">
+      <button type="button" class="btn icon sm tool-btn${state.siteExcluded ? ' is-active' : ''}" data-act="toggle-exclude"
+        aria-pressed="${state.siteExcluded ? 'true' : 'false'}"
+        ${canExclude ? '' : 'disabled'}
+        title="${state.siteExcluded ? `Enable capture on ${esc(host)}` : host ? `Exclude ${esc(host)}` : 'No site to exclude'}"
+        aria-label="${state.siteExcluded ? 'Enable this site' : 'Exclude this site'}">
+        ${icons.ban(14)}
+      </button>
+      <button type="button" class="btn icon sm tool-btn${state.extensiveDetection ? ' is-active' : ''}" data-act="toggle-extensive"
+        aria-pressed="${state.extensiveDetection ? 'true' : 'false'}"
+        title="${state.extensiveDetection ? 'Extensive detection on (click to turn off)' : 'Enable Extensive detection'}"
+        aria-label="Extensive detection">
+        ${icons.zap(14)}
+      </button>
+      <button type="button" class="btn icon sm tool-btn" data-act="rescan" id="rescan-btn"
+        title="Rescan page for media" aria-label="Rescan page">
+        ${icons.refresh(14)}
+      </button>
+      <button type="button" class="btn icon sm tool-btn${state.compactPopup ? ' is-active' : ''}" data-act="toggle-compact"
+        aria-pressed="${state.compactPopup ? 'true' : 'false'}"
+        title="${state.compactPopup ? 'Standard layout' : 'Compact mode'}"
+        aria-label="Compact mode">
+        ${icons.rows(14)}
+      </button>
+    </div>
+  `;
+}
+
+function renderAlert(): void {
+  const slot = document.getElementById('alert-slot');
+  if (!slot || !state) return;
+  slot.innerHTML = alertCardHtml(state.connection);
+}
+
+function renderFilterPanel(): void {
+  const panel = document.getElementById('filter-panel');
+  const btn = document.getElementById('filter-btn');
+  const dot = document.getElementById('filter-dot');
+  if (!panel || !btn || !dot) return;
+
+  const active = !filtersAreDefault();
+  dot.hidden = !active;
+  btn.classList.toggle('is-active', filterPanelOpen);
+  btn.setAttribute('aria-expanded', filterPanelOpen ? 'true' : 'false');
+  panel.hidden = !filterPanelOpen;
+
+  if (!filterPanelOpen) return;
+
+  const typeLabels: Array<{ id: FilterType; label: string }> = [
+    { id: 'hls', label: 'HLS' },
+    { id: 'dash', label: 'DASH' },
+    { id: 'direct', label: 'MP4' },
+    { id: 'audio', label: 'Audio' },
+    { id: 'subtitles', label: 'Subtitles' },
+  ];
+
+  panel.innerHTML = `
+    <div class="filter-types" role="group" aria-label="Media types">
+      ${typeLabels
+        .map((item) => {
+          const on = filters.types.includes(item.id);
+          return `<button type="button" class="type-pill" data-filter-type="${item.id}" aria-pressed="${on ? 'true' : 'false'}">${item.label}</button>`;
+        })
+        .join('')}
+    </div>
+    <div class="filter-selects">
+      <label class="filter-select-label">
+        <span>Min</span>
+        <select id="filter-height" class="filter-select tnum" aria-label="Minimum resolution">
+          <option value="0"${filters.minHeight === 0 ? ' selected' : ''}>Any</option>
+          <option value="480"${filters.minHeight === 480 ? ' selected' : ''}>480p+</option>
+          <option value="720"${filters.minHeight === 720 ? ' selected' : ''}>720p+</option>
+          <option value="1080"${filters.minHeight === 1080 ? ' selected' : ''}>1080p+</option>
+          <option value="1440"${filters.minHeight === 1440 ? ' selected' : ''}>1440p+</option>
+          <option value="2160"${filters.minHeight === 2160 ? ' selected' : ''}>4K</option>
+        </select>
+      </label>
+      <label class="filter-select-label">
+        <span>Sort</span>
+        <select id="filter-sort" class="filter-select" aria-label="Sort order">
+          <option value="newest"${filters.sort === 'newest' ? ' selected' : ''}>Newest</option>
+          <option value="resolution"${filters.sort === 'resolution' ? ' selected' : ''}>Resolution</option>
+          <option value="size"${filters.sort === 'size' ? ' selected' : ''}>Size</option>
+          <option value="duration"${filters.sort === 'duration' ? ' selected' : ''}>Duration</option>
+        </select>
+      </label>
+      <button type="button" class="btn ghost sm" data-act="reset-filters"${active ? '' : ' disabled'}>Reset</button>
+    </div>
+  `;
+}
+
+function visibleGroups(): MediaGroup[] {
+  if (!state || pendingClear) return [];
+  const hidden = new Set(state.hiddenIds);
+  return state.groups.filter((g) => !hidden.has(g.id));
+}
+
+function renderMediaList(): void {
+  const slot = document.getElementById('media-list-slot');
+  const countEl = document.getElementById('media-count');
+  const clearBtn = document.getElementById('clear-btn') as HTMLButtonElement | null;
+  if (!slot || !state) return;
+
+  const base = visibleGroups();
+  const filtered = filterGroups(base, searchQuery, filters);
+
+  if (countEl) countEl.textContent = String(filtered.length);
+  if (clearBtn) clearBtn.disabled = base.length === 0;
+
+  // Close split menu if its group disappeared
+  if (openMenuGroupId && !filtered.some((g) => g.id === openMenuGroupId)) {
+    closeSplitMenu();
+  }
+
+  if (isRestrictedUrl(state.tabUrl)) {
+    slot.innerHTML = `<div class="empty">
+      <div class="empty-ic">${icons.ban(16)}</div>
+      <b>Restricted browser page</b>
+      <p>Browser security prevents inspecting media on internal pages.</p>
+    </div>`;
+    return;
+  }
+
+  if (state.siteExcluded && base.length === 0) {
+    const host = hostOf(state.tabUrl);
+    slot.innerHTML = `<div class="empty">
+      <div class="empty-ic">${icons.ban(16)}</div>
+      <b>Site excluded</b>
+      <p>Prism Plus is paused on ${esc(host || 'this site')}.</p>
+      <div class="empty-actions">
+        <button type="button" class="btn primary sm" data-act="toggle-exclude">Enable on this site</button>
+      </div>
+    </div>`;
+    return;
+  }
+
+  if (base.length === 0) {
+    slot.innerHTML = `<div class="empty">
+      <div class="empty-ic">${icons.film(16)}</div>
+      <b>${esc(t('noMedia'))}</b>
+      <p>Play a video or audio stream on the page, or run a scan.</p>
+      <div class="empty-actions">
+        ${state.extensiveDetection ? '' : `<button type="button" class="btn primary sm" data-act="enable-extensive">${icons.zap(13)}Enable Extensive detection</button>`}
+        <button type="button" class="btn sm" data-act="rescan">${icons.refresh(13)}Rescan page</button>
+        ${state.hiddenIds.length ? `<button type="button" class="btn ghost sm" data-act="unhide-all">Show ${state.hiddenIds.length} hidden</button>` : ''}
+      </div>
+    </div>`;
+    return;
+  }
+
+  if (filtered.length === 0) {
+    slot.innerHTML = `<div class="empty">
+      <div class="empty-ic">${icons.search(16)}</div>
+      <b>No matching media</b>
+      <p>Nothing matches your current search or filter settings.</p>
+      <div class="empty-actions">
+        <button type="button" class="btn sm" data-act="reset-filters">Clear filters</button>
+      </div>
+    </div>`;
+    return;
+  }
+
+  const mainGroups = filtered.filter((g) => !g.noisy);
+  const noisyGroups = filtered.filter((g) => g.noisy);
+
+  const noiseHtml = noisyGroups.length
+    ? `<details class="noise-group" id="noise-group"${noiseOpen ? ' open' : ''}>
+        <summary><span>Small clips / previews</span><span class="count-badge tnum">${noisyGroups.length}</span></summary>
+        <div class="noise-list">${noisyGroups.map(mediaCardHtml).join('')}</div>
+      </details>`
+    : '';
+
+  slot.innerHTML = `<div class="list" id="media">${mainGroups.map(mediaCardHtml).join('')}${noiseHtml}</div>`;
+
+  const detailsEl = document.getElementById('noise-group') as HTMLDetailsElement | null;
+  if (detailsEl) {
+    detailsEl.addEventListener('toggle', () => {
+      noiseOpen = detailsEl.open;
+    });
+  }
+}
+
+/* ------------------------------ Split Menu ----------------------------- */
+
+function closeSplitMenu(): void {
+  const menu = document.getElementById('split-menu');
+  if (menu) menu.hidden = true;
+  if (openMenuGroupId) {
+    const btn = document.querySelector<HTMLElement>(`.more-btn[data-group="${CSS.escape(openMenuGroupId)}"]`);
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+    openMenuGroupId = null;
+  }
+}
+
+function openSplitMenu(groupId: string, anchor: HTMLElement): void {
+  const menu = document.getElementById('split-menu');
+  const group = state?.groups.find((g) => g.id === groupId);
+  if (!menu || !group) return;
+
+  if (openMenuGroupId === groupId && !menu.hidden) {
+    closeSplitMenu();
+    return;
+  }
+  closeSplitMenu();
+
+  const picked = chosenOptionFor(group);
+  const hasSubs = group.options.some((o) => o.role === 'subtitles');
+  const canAudioOnly = group.bucket !== 'subtitles' && group.hasAudio !== false;
+  const canDirectFallback =
+    !group.primary.youtube &&
+    (group.bucket === 'direct' || picked?.role === 'audio' || picked?.role === 'subtitles');
+
+  const items: string[] = [];
+  if (canAudioOnly) {
+    items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="audio" data-group="${esc(group.id)}">${icons.audio(14)}<span>Download audio only</span></button>`);
+  }
+  if (hasSubs) {
+    items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="subtitles" data-group="${esc(group.id)}">${icons.subtitles(14)}<span>Download subtitles</span></button>`);
+  }
+  items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="copy" data-group="${esc(group.id)}">${icons.copy(14)}<span>Copy URL</span></button>`);
+  if (canDirectFallback) {
+    items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="direct" data-group="${esc(group.id)}">${icons.download(14)}<span>Direct browser download</span></button>`);
+  }
+  items.push(`<div class="menu-sep"></div>`);
+  items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="hide" data-group="${esc(group.id)}">${icons.eyeOff(14)}<span>Hide item</span></button>`);
+
+  menu.innerHTML = items.join('');
+  menu.hidden = false;
+  openMenuGroupId = groupId;
+  anchor.setAttribute('aria-expanded', 'true');
+
+  // Position cleanly without clipping against popup edges.
+  const rect = anchor.getBoundingClientRect();
+  const menuW = menu.offsetWidth || 196;
+  const menuH = menu.offsetHeight || 160;
+  const left = Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8));
+  const fitsBelow = rect.bottom + 4 + menuH <= window.innerHeight - 8;
+  const top = fitsBelow ? rect.bottom + 4 : Math.max(8, rect.top - menuH - 4);
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+/* ------------------------------ Data & Actions ------------------------- */
+
+async function fetchState(): Promise<PopupGroupsState | null> {
+  if (IS_DEMO) return buildDemoState();
+  const s = await sendInternal<PopupGroupsState>({ kind: 'popupGroups', tabId });
+  return s ?? null;
+}
+
+async function load(): Promise<void> {
+  const s = await fetchState();
+  if (!s) return;
+  state = s;
+  if (tabId < 0 && s.tabId >= 0) tabId = s.tabId;
+  renderShell();
+}
+
 let followTimer: ReturnType<typeof setTimeout> | undefined;
 function follow(): void {
   clearTimeout(followTimer);
   followTimer = setTimeout(async () => {
-    // Not while a quality list is open: it would close under the pointer.
-    if (document.activeElement instanceof HTMLSelectElement) return follow();
-    const s = await sendInternal<PopupState>({ kind: 'popupState', tabId });
+    // Do not disrupt an open native <select> or open split menu.
+    if (document.activeElement instanceof HTMLSelectElement || openMenuGroupId) return follow();
+    const s = await fetchState();
     if (!s || !state) return;
-    state.media = s.media;
-    renderMedia();
-  }, 700);
+    state.groups = s.groups;
+    state.hiddenIds = s.hiddenIds;
+    state.tabUrl = s.tabUrl;
+    state.pageTitle = s.pageTitle;
+    state.siteExcluded = s.siteExcluded;
+    state.connection = s.connection;
+    state.appVersion = s.appVersion;
+    // Update only dynamic slots so #search-input focus and cursor never break.
+    renderHeader();
+    renderAlert();
+    renderMediaList();
+  }, 450);
 }
 
 async function refreshStatus(): Promise<void> {
+  if (IS_DEMO || !state) return;
   const c = await sendInternal<ConnectionInfo>({ kind: 'refreshStatus' });
   if (c && state) {
     state.connection = c;
-    render();
+    renderHeader();
+    renderAlert();
   }
+}
+
+async function dispatchGroupDownload(
+  group: MediaGroup,
+  option: MediaOption,
+  overrides?: { audioOnly?: boolean; directFallback?: boolean },
+): Promise<ActionResult> {
+  if (IS_DEMO) {
+    const label = overrides?.directFallback
+      ? 'Started direct browser download'
+      : overrides?.audioOnly
+        ? 'Sent audio track to Prism Plus'
+        : option.role === 'subtitles'
+          ? 'Saved subtitles'
+          : 'Sent to Prism Plus';
+    toast(label);
+    return { ok: true };
+  }
+  const r = await sendInternal<ActionResult>({
+    kind: 'downloadGroupOption',
+    tabId,
+    tabUrl: state?.tabUrl,
+    option,
+    group,
+    ...(overrides ? { overrides } : {}),
+  });
+  if (r?.ok) toast(overrides?.directFallback ? 'Started browser download' : 'Sent to Prism Plus');
+  return r ?? { ok: false, error: t('extensionRestarting') };
+}
+
+function flushPendingClear(): void {
+  if (!pendingClear) return;
+  clearTimeout(pendingClear.timer);
+  pendingClear = null;
+  if (!IS_DEMO) void sendInternal({ kind: 'clearMedia', tabId });
+}
+
+function startDelayedClear(): void {
+  if (!state) return;
+  flushPendingClear();
+  const snapshot = [...state.groups];
+  const timer = setTimeout(() => {
+    if (!pendingClear) return;
+    pendingClear = null;
+    if (state) state.groups = [];
+    chosen.clear();
+    if (!IS_DEMO) void sendInternal({ kind: 'clearMedia', tabId });
+    renderMediaList();
+  }, 3000);
+  pendingClear = { timer, groups: snapshot };
+  renderMediaList();
+  toast('Cleared media list', {
+    undoLabel: 'Undo',
+    durationMs: 3000,
+    onUndo: () => {
+      if (!pendingClear) return;
+      clearTimeout(pendingClear.timer);
+      if (state) state.groups = pendingClear.groups;
+      pendingClear = null;
+      renderMediaList();
+    },
+  });
 }
 
 async function act(el: HTMLElement): Promise<void> {
-  if (busy) return;
+  if (!state) return;
   const a = el.dataset.act;
-  if (a === 'options') {
-    await api.runtime.openOptionsPage();
+
+  if (a === 'toggle-filter') {
+    filterPanelOpen = !filterPanelOpen;
+    renderFilterPanel();
     return;
   }
+
+  if (a === 'reset-filters') {
+    searchQuery = '';
+    const input = document.getElementById('search-input') as HTMLInputElement | null;
+    const clearSearch = document.getElementById('search-clear') as HTMLButtonElement | null;
+    if (input) input.value = '';
+    if (clearSearch) clearSearch.hidden = true;
+    filters = { ...DEFAULT_FILTERS, types: [...DEFAULT_FILTERS.types] };
+    renderFilterPanel();
+    renderMediaList();
+    return;
+  }
+
+  if (a === 'menu') {
+    const gid = el.dataset.group;
+    if (gid) openSplitMenu(gid, el);
+    return;
+  }
+
+  if (a === 'clear') {
+    startDelayedClear();
+    return;
+  }
+
+  if (a === 'options') {
+    if (IS_DEMO) toast('Options opened');
+    else await api.runtime.openOptionsPage();
+    return;
+  }
+
+  if (busy) return;
   busy = true;
-  (el as HTMLButtonElement).disabled = true;
+  if (el instanceof HTMLButtonElement) el.disabled = true;
+
   try {
     let r: ActionResult | undefined;
     switch (a) {
-      case 'media':
-        r = await sendInternal<ActionResult>({ kind: 'downloadMedia', tabId, key: el.dataset.key! });
-        if (r?.ok) toast(t('sentToPrism'));
-        break;
-      case 'clear':
-        r = await sendInternal<ActionResult>({ kind: 'clearMedia', tabId });
-        if (r?.ok && state) {
-          state.media = [];
-          chosen.clear();
-          renderMedia();
+      case 'media': {
+        const gid = el.dataset.group!;
+        const group = state.groups.find((g) => g.id === gid);
+        const option = group ? chosenOptionFor(group) : undefined;
+        if (!group || !option) {
+          r = { ok: false, error: t('mediaGone') };
+          break;
         }
+        r = await dispatchGroupDownload(group, option);
         break;
-      case 'collect':
-        r = await sendInternal<ActionResult>({ kind: 'collect', tabId, mode: el.dataset.mode as BatchKind });
-        if (r?.ok) toast(r.count === 1 ? t('sentOne') : r.count ? t('sentMany', String(r.count)) : t('nothingFound'));
+      }
+      case 'toggle-exclude': {
+        const host = hostOf(state.tabUrl);
+        if (!host) return;
+        const nextExcluded = !state.siteExcluded;
+        if (IS_DEMO) {
+          state.siteExcluded = nextExcluded;
+          r = { ok: true };
+        } else {
+          r = await sendInternal<ActionResult>({ kind: 'toggleSiteExcluded', host, excluded: nextExcluded, tabId });
+          if (r?.ok) {
+            const refreshed = await fetchState();
+            if (refreshed) state = refreshed;
+          }
+        }
+        renderToolbar();
+        renderMediaList();
+        toast(state.siteExcluded ? `Excluded ${host}` : `Enabled ${host}`);
         break;
-      case 'open':
-      case 'launch':
-        r = await sendInternal<ActionResult>({ kind: 'openApp', page: 'main' });
+      }
+      case 'toggle-extensive':
+      case 'enable-extensive': {
+        const next = a === 'enable-extensive' ? true : !state.extensiveDetection;
+        if (IS_DEMO) {
+          state.extensiveDetection = next;
+          r = { ok: true };
+        } else {
+          r = await sendInternal<ActionResult>({ kind: 'setExtensiveDetection', enabled: next, tabId });
+          if (r?.ok) state.extensiveDetection = next;
+        }
+        renderToolbar();
+        renderMediaList();
+        toast(next ? 'Extensive detection enabled' : 'Extensive detection off');
+        break;
+      }
+      case 'toggle-compact': {
+        const next = !state.compactPopup;
+        if (IS_DEMO) {
+          state.compactPopup = next;
+          r = { ok: true };
+        } else {
+          r = await sendInternal<ActionResult>({ kind: 'setCompactPopup', compact: next });
+          if (r?.ok) state.compactPopup = next;
+        }
+        applyCompactAttr(state.compactPopup);
+        renderToolbar();
+        break;
+      }
+      case 'rescan': {
+        const btn = document.getElementById('rescan-btn');
+        btn?.classList.add('is-spin');
+        if (IS_DEMO) {
+          r = { ok: true };
+        } else {
+          r = await sendInternal<ActionResult>({ kind: 'rescanTab', tabId });
+          const refreshed = await fetchState();
+          if (refreshed) state = refreshed;
+        }
+        setTimeout(() => btn?.classList.remove('is-spin'), 450);
+        renderMediaList();
+        if (r?.ok) toast('Page rescanned');
+        break;
+      }
+      case 'unhide-all': {
+        if (IS_DEMO) {
+          state.hiddenIds = [];
+          r = { ok: true };
+        } else {
+          r = await sendInternal<ActionResult>({ kind: 'unhideAllGroups', tabId });
+          if (r?.ok) state.hiddenIds = [];
+        }
+        renderMediaList();
+        break;
+      }
+      case 'collect': {
+        const mode = el.dataset.mode as BatchKind;
+        if (IS_DEMO) {
+          r = { ok: true, count: mode === 'links' ? 14 : mode === 'images' ? 8 : 3 };
+        } else {
+          r = await sendInternal<ActionResult>({ kind: 'collect', tabId, mode });
+        }
         if (r?.ok) {
-          if (a === 'open') window.close();
-          else await refreshStatus();
+          toast(r.count === 1 ? t('sentOne') : r.count ? t('sentMany', String(r.count)) : t('nothingFound'));
         }
         break;
-      case 'retry':
+      }
+      case 'open':
+      case 'launch': {
+        if (IS_DEMO) {
+          state.connection = { state: 'connected', appVersion: '1.4.1' };
+          renderHeader();
+          renderAlert();
+          r = { ok: true };
+          toast('Launched Prism Plus');
+        } else {
+          r = await sendInternal<ActionResult>({ kind: 'openApp', page: 'main' });
+          if (r?.ok) {
+            if (a === 'open') window.close();
+            else await refreshStatus();
+          }
+        }
+        break;
+      }
+      case 'retry': {
         await refreshStatus();
         r = { ok: true };
         break;
+      }
     }
-    if (r && !r.ok) toast(r.error ?? t('somethingWentWrong'), true);
-    if (!r) toast(t('extensionRestarting'), true);
+    if (r && !r.ok) toast(r.error ?? t('somethingWentWrong'), { bad: true });
+    else if (!r) toast(t('extensionRestarting'), { bad: true });
   } finally {
     busy = false;
-    (el as HTMLButtonElement).disabled = false;
-    if (a !== 'retry' && a !== 'launch') void refreshStatus();
+    if (el instanceof HTMLButtonElement) el.disabled = false;
+    if (a !== 'retry' && a !== 'launch' && a !== 'toggle-compact' && !IS_DEMO) void refreshStatus();
   }
 }
 
+async function handleMenuAction(item: HTMLElement): Promise<void> {
+  if (!state) return;
+  const actName = item.dataset.menuAct;
+  const gid = item.dataset.group;
+  closeSplitMenu();
+  if (!actName || !gid) return;
+  const group = state.groups.find((g) => g.id === gid);
+  if (!group) return;
+  const picked = chosenOptionFor(group);
+
+  switch (actName) {
+    case 'audio': {
+      const audioOpt = group.options.find((o) => o.role === 'audio') ?? picked;
+      if (audioOpt) {
+        const r = await dispatchGroupDownload(group, audioOpt, { audioOnly: true });
+        if (!r.ok) toast(r.error ?? t('somethingWentWrong'), { bad: true });
+      }
+      break;
+    }
+    case 'subtitles': {
+      const subOpt =
+        (picked?.role === 'subtitles' ? picked : undefined) ??
+        group.options.find((o) => o.role === 'subtitles');
+      if (subOpt) {
+        const r = await dispatchGroupDownload(group, subOpt);
+        if (!r.ok) toast(r.error ?? t('somethingWentWrong'), { bad: true });
+      }
+      break;
+    }
+    case 'copy': {
+      const url = picked?.url || group.primary.url;
+      try {
+        await navigator.clipboard.writeText(url);
+        toast('Copied URL');
+      } catch {
+        toast('Could not copy URL', { bad: true });
+      }
+      break;
+    }
+    case 'direct': {
+      if (picked) {
+        const r = await dispatchGroupDownload(group, picked, { directFallback: true });
+        if (!r.ok) toast(r.error ?? t('somethingWentWrong'), { bad: true });
+      }
+      break;
+    }
+    case 'hide': {
+      if (!state.hiddenIds.includes(group.id)) state.hiddenIds = [...state.hiddenIds, group.id];
+      if (!IS_DEMO) void sendInternal({ kind: 'hideGroup', tabId, groupId: group.id });
+      renderMediaList();
+      toast('Item hidden', {
+        undoLabel: 'Undo',
+        durationMs: 3200,
+        onUndo: () => {
+          if (!state) return;
+          state.hiddenIds = [];
+          if (!IS_DEMO) void sendInternal({ kind: 'unhideAllGroups', tabId });
+          renderMediaList();
+        },
+      });
+      break;
+    }
+  }
+}
+
+/* ------------------------------ Event Wiring --------------------------- */
+
 app.addEventListener('click', (e) => {
-  const el = (e.target as HTMLElement).closest<HTMLElement>('[data-act]');
-  if (el) void act(el);
-});
-app.addEventListener('change', async (e) => {
-  const t = e.target as HTMLInputElement;
-  if (t instanceof HTMLSelectElement && t.dataset.fam) {
-    chosen.set(t.dataset.fam, t.value);
-    renderMedia();
+  const target = e.target as HTMLElement;
+
+  const menuBtn = target.closest<HTMLElement>('[data-menu-act]');
+  if (menuBtn) {
+    void handleMenuAction(menuBtn);
     return;
   }
-  if (t.id === 'capture') {
-    await sendInternal({ kind: 'setPaused', paused: !t.checked });
-    await load();
+
+  const typeBtn = target.closest<HTMLElement>('[data-filter-type]');
+  if (typeBtn) {
+    const ft = typeBtn.dataset.filterType as FilterType;
+    const exists = filters.types.includes(ft);
+    if (exists && filters.types.length > 1) {
+      filters.types = filters.types.filter((t) => t !== ft);
+    } else if (!exists) {
+      filters.types = [...filters.types, ft];
+    }
+    renderFilterPanel();
+    renderMediaList();
+    return;
+  }
+
+  const actEl = target.closest<HTMLElement>('[data-act]');
+  if (actEl) {
+    if (actEl.dataset.act !== 'menu') closeSplitMenu();
+    void act(actEl);
+    return;
+  }
+
+  if (!target.closest('#split-menu')) closeSplitMenu();
+});
+
+app.addEventListener('change', async (e) => {
+  const target = e.target as HTMLElement;
+
+  if (target instanceof HTMLSelectElement && target.dataset.group) {
+    chosen.set(target.dataset.group, target.value);
+    renderMediaList();
+    return;
+  }
+
+  if (target.id === 'filter-height' && target instanceof HTMLSelectElement) {
+    filters.minHeight = Number(target.value) || 0;
+    renderFilterPanel();
+    renderMediaList();
+    return;
+  }
+
+  if (target.id === 'filter-sort' && target instanceof HTMLSelectElement) {
+    filters.sort = target.value as SortMode;
+    renderFilterPanel();
+    renderMediaList();
+    return;
+  }
+
+  if (target.id === 'capture' && target instanceof HTMLInputElement && state) {
+    const paused = !target.checked;
+    state.state.paused = paused;
+    if (!IS_DEMO) await sendInternal({ kind: 'setPaused', paused });
+    renderToolbar();
   }
 });
 
-api.runtime.onMessage.addListener((msg: { kind?: string; tabId?: number }) => {
-  if (msg?.kind === 'mediaChanged' && msg.tabId === tabId) follow();
-  return false;
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && openMenuGroupId) {
+    closeSplitMenu();
+  }
 });
 
+window.addEventListener('pagehide', flushPendingClear);
+
+if (api?.runtime?.onMessage) {
+  api.runtime.onMessage.addListener((msg: { kind?: string; tabId?: number }) => {
+    if (msg?.kind === 'mediaChanged' && msg.tabId === tabId) follow();
+    return false;
+  });
+}
+
+/* ------------------------------ Demo Preview Data ---------------------- */
+
+function svgThumb(label: string, accent: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="72" viewBox="0 0 120 72"><rect width="120" height="72" fill="#18181b"/><rect x="8" y="8" width="104" height="56" rx="4" fill="#27272a"/><circle cx="60" cy="36" r="14" fill="${accent}" fill-opacity="0.22"/><polygon points="56,30 67,36 56,42" fill="#f4f4f5"/><text x="12" y="20" fill="#a1a1aa" font-family="sans-serif" font-size="9" font-weight="600">${label}</text></svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+
+function buildDemoState(): PopupGroupsState {
+  const now = Date.now();
+  const base = defaultState();
+  base.appVersion = '1.4.1';
+  const groups = groupDetections([
+    {
+      id: 'demo-yt',
+      tabId: 1,
+      url: 'https://www.youtube.com/watch?v=uxpDa-c-4Mc',
+      kind: 'direct',
+      origin: 'page',
+      pageUrl: 'https://www.youtube.com/watch?v=uxpDa-c-4Mc',
+      pageTitle: 'Charge — Blender Open Movie (4K) - YouTube',
+      host: 'youtube.com',
+      title: 'Charge — Blender Open Movie (4K)',
+      thumbnail: svgThumb('4K HDR', '#f4f4f5'),
+      duration: 214,
+      width: 3840,
+      height: 2160,
+      qualityHeights: [2160, 1440, 1080, 720, 480, 360],
+      youtube: true,
+      hasAudio: true,
+      discoveredAt: now - 30_000,
+      lastSeenAt: now - 1000,
+    },
+    {
+      id: 'demo-hls',
+      tabId: 1,
+      url: 'https://cdn.twitch.tv/live/finals/master.m3u8',
+      kind: 'hls',
+      origin: 'network',
+      pageUrl: 'https://www.twitch.tv/esl_finals',
+      pageTitle: 'Grand Finals — Main Broadcast',
+      host: 'twitch.tv',
+      title: 'Grand Finals — Main Broadcast (60fps)',
+      thumbnail: svgThumb('HLS', '#22c55e'),
+      duration: 3420,
+      hasAudio: true,
+      hls: {
+        masterUrl: 'https://cdn.twitch.tv/live/finals/master.m3u8',
+        variants: [
+          { url: 'https://cdn.twitch.tv/live/finals/1080p60.m3u8', bandwidth: 6_200_000, width: 1920, height: 1080, fps: 60 },
+          { url: 'https://cdn.twitch.tv/live/finals/720p60.m3u8', bandwidth: 3_100_000, width: 1280, height: 720, fps: 60 },
+          { url: 'https://cdn.twitch.tv/live/finals/480p.m3u8', bandwidth: 1_400_000, width: 854, height: 480, fps: 30 },
+        ],
+        audio: [
+          { url: 'https://cdn.twitch.tv/live/finals/audio-en.m3u8', name: 'English (Source)', lang: 'en', type: 'audio', isDefault: true },
+        ],
+        subtitles: [
+          { url: 'https://cdn.twitch.tv/live/finals/subs-en.vtt', name: 'English CC', lang: 'en', type: 'subtitles', isDefault: true },
+          { url: 'https://cdn.twitch.tv/live/finals/subs-ja.vtt', name: 'Japanese', lang: 'ja', type: 'subtitles' },
+        ],
+        duration: 3420,
+      },
+      discoveredAt: now - 20_000,
+      lastSeenAt: now - 2000,
+    },
+    {
+      id: 'demo-mp4',
+      tabId: 1,
+      url: 'https://assets.example.com/releases/product-demo-1080p.mp4',
+      kind: 'direct',
+      origin: 'network',
+      pageUrl: 'https://example.com/showcase',
+      pageTitle: 'Product Showcase',
+      host: 'example.com',
+      title: 'product-demo-1080p.mp4',
+      thumbnail: svgThumb('MP4', '#a1a1aa'),
+      contentType: 'video/mp4',
+      size: 50_960_793,
+      duration: 92,
+      width: 1920,
+      height: 1080,
+      hasAudio: true,
+      discoveredAt: now - 15_000,
+      lastSeenAt: now - 3000,
+    },
+    {
+      id: 'demo-noise',
+      tabId: 1,
+      url: 'https://assets.example.com/hero-loop-ambient.mp4',
+      kind: 'direct',
+      origin: 'media-element',
+      pageUrl: 'https://example.com/showcase',
+      pageTitle: 'Product Showcase',
+      host: 'example.com',
+      title: 'hero-loop-ambient.mp4',
+      contentType: 'video/mp4',
+      size: 420_000,
+      duration: 4,
+      width: 1280,
+      height: 720,
+      hasAudio: false,
+      ambientLoop: true,
+      discoveredAt: now - 10_000,
+      lastSeenAt: now - 4000,
+    },
+  ]);
+
+  // Override youtube grouping quirk in demo mode so all 4 sample cards show simultaneously!
+  const allGroups = groupDetections([
+    {
+      id: 'demo-hls',
+      tabId: 1,
+      url: 'https://cdn.twitch.tv/live/finals/master.m3u8',
+      kind: 'hls',
+      origin: 'network',
+      pageUrl: 'https://www.twitch.tv/esl_finals',
+      pageTitle: 'Grand Finals — Main Broadcast',
+      host: 'twitch.tv',
+      title: 'Grand Finals — Main Broadcast (60fps)',
+      thumbnail: svgThumb('HLS', '#22c55e'),
+      duration: 3420,
+      hasAudio: true,
+      hls: {
+        masterUrl: 'https://cdn.twitch.tv/live/finals/master.m3u8',
+        variants: [
+          { url: 'https://cdn.twitch.tv/live/finals/1080p60.m3u8', bandwidth: 6_200_000, width: 1920, height: 1080, fps: 60 },
+          { url: 'https://cdn.twitch.tv/live/finals/720p60.m3u8', bandwidth: 3_100_000, width: 1280, height: 720, fps: 60 },
+          { url: 'https://cdn.twitch.tv/live/finals/480p.m3u8', bandwidth: 1_400_000, width: 854, height: 480, fps: 30 },
+        ],
+        audio: [
+          { url: 'https://cdn.twitch.tv/live/finals/audio-en.m3u8', name: 'English (Source)', lang: 'en', type: 'audio', isDefault: true },
+        ],
+        subtitles: [
+          { url: 'https://cdn.twitch.tv/live/finals/subs-en.vtt', name: 'English CC', lang: 'en', type: 'subtitles', isDefault: true },
+          { url: 'https://cdn.twitch.tv/live/finals/subs-ja.vtt', name: 'Japanese', lang: 'ja', type: 'subtitles' },
+        ],
+        duration: 3420,
+      },
+      discoveredAt: now - 20_000,
+      lastSeenAt: now - 2000,
+    },
+    {
+      id: 'demo-mp4',
+      tabId: 1,
+      url: 'https://assets.example.com/releases/product-demo-1080p.mp4',
+      kind: 'direct',
+      origin: 'network',
+      pageUrl: 'https://example.com/showcase',
+      pageTitle: 'Product Showcase',
+      host: 'example.com',
+      title: 'product-demo-1080p.mp4',
+      thumbnail: svgThumb('MP4', '#a1a1aa'),
+      contentType: 'video/mp4',
+      size: 50_960_793,
+      duration: 92,
+      width: 1920,
+      height: 1080,
+      hasAudio: true,
+      discoveredAt: now - 15_000,
+      lastSeenAt: now - 3000,
+    },
+    {
+      id: 'demo-noise',
+      tabId: 1,
+      url: 'https://assets.example.com/hero-loop-ambient.mp4',
+      kind: 'direct',
+      origin: 'media-element',
+      pageUrl: 'https://example.com/showcase',
+      pageTitle: 'Product Showcase',
+      host: 'example.com',
+      title: 'hero-loop-ambient.mp4',
+      contentType: 'video/mp4',
+      size: 420_000,
+      duration: 4,
+      width: 1280,
+      height: 720,
+      hasAudio: false,
+      ambientLoop: true,
+      discoveredAt: now - 10_000,
+      lastSeenAt: now - 4000,
+    },
+  ]);
+
+  const combined = [...groups, ...allGroups];
+  const offlineDemo = new URLSearchParams(location.search).get('offline') === '1';
+
+  return {
+    groups: combined,
+    hiddenIds: [],
+    tabId: 1,
+    tabUrl: 'https://www.youtube.com/watch?v=uxpDa-c-4Mc',
+    pageTitle: 'Charge — Blender Open Movie (4K)',
+    siteExcluded: false,
+    extensiveDetection: false,
+    compactPopup: new URLSearchParams(location.search).get('compact') === '1',
+    state: base,
+    connection: offlineDemo
+      ? { state: 'app_down', error: 'Native host unreachable' }
+      : { state: 'connected', appVersion: '1.4.1' },
+    appVersion: '1.4.1',
+  };
+}
+
+/* ------------------------------ Init ----------------------------------- */
+
 (async () => {
-  const q = new URLSearchParams(location.search).get('tabId');
-  if (q) tabId = Number(q);
-  else {
-    const [tab] = await api.tabs.query({ active: true, currentWindow: true });
-    tabId = tab?.id ?? -1;
+  if (!IS_DEMO) {
+    const q = new URLSearchParams(location.search).get('tabId');
+    if (q) tabId = Number(q);
+    else if (api?.tabs?.query) {
+      const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+      tabId = tab?.id ?? -1;
+    }
+  } else {
+    tabId = 1;
   }
   await load();
   await refreshStatus();

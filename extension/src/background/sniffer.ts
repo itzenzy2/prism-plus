@@ -1,22 +1,98 @@
 /**
- * Media sniffing: observes responses (non-blocking `webRequest`) and keeps a
- * per-tab list of media (HLS/DASH manifests, progressive video/audio) in
- * `storage.session` so it survives service-worker restarts. Cleared when the
- * tab navigates, also when a single-page app moves to another view (#230).
+ * Media sniffing & Moss detection engine:
+ * - Preserves Prism's `MediaItem[]` list per tab (`media:${tabId}`) for full backwards compatibility.
+ * - Adds Moss's `DetectedMedia[]` pipeline (`detected:${tabId}`) with `originOwners` worker attribution,
+ *   segment collapsing, HLS/DASH manifest parsing, MP4/WebM Range probing, YouTube quality-ladder
+ *   inspection, and page-hook event/metadata merging.
  */
 import { api } from '../shared/api';
-import { type MediaItem, addMedia, classifyMedia, isIgnoredMediaUrl, mediaKey, mediaName, qualityFromUrl, streamRowCount, totalSize } from '../shared/media';
+import {
+  type MediaItem,
+  addMedia,
+  classifyMedia,
+  isIgnoredMediaUrl,
+  mediaKey,
+  mediaName,
+  qualityFromUrl,
+  streamRowCount,
+  totalSize,
+  visibleMedia,
+} from '../shared/media';
+import {
+  type DetectedMedia,
+  type HlsInfo,
+  type MediaGroup,
+  type PageEvent,
+  type PageMeta,
+  classifyUrl,
+  detectionId,
+  extensionOf,
+  groupDetections,
+  heightFromUrl,
+  hlsSegmentFormat,
+  hostOf,
+  isFilenameTitle,
+  isHttpsUrl,
+  isYouTubeMediaUrl,
+  isYouTubeUrl,
+  looseUrlKey,
+  mergeDetection,
+  parseDashManifest,
+  parseHlsMediaPlaylist,
+  parseHlsPlaylist,
+  parseMp4Metadata,
+  parseMp4Tail,
+  parseWebmDuration,
+  readYouTubeQualities,
+  sameYouTubePage,
+  youtubeThumbnail,
+  youtubeTitle,
+  youtubeVideoId,
+} from '../shared/moss';
+import { isExcluded, locksAccount } from '../shared/rules';
 import { setTabCount } from './badge';
+import { tabInfo } from './context';
+import { fetchRangeResource, fetchTextResource } from './probe-net';
 import { requestById } from './requests';
+import { getState } from './state';
+
+export { visibleMedia };
 
 const SNIFF_TYPES = ['media', 'xmlhttprequest', 'other', 'object', 'main_frame', 'sub_frame'] as chrome.webRequest.ResourceType[];
+const WORKER_SNIFF_TYPES = ['media', 'xmlhttprequest', 'other', 'object'] as chrome.webRequest.ResourceType[];
+const MAX_DETECTED_ITEMS = 80;
+const ORIGIN_TTL_MS = 10 * 60_000;
+const MAX_ORIGIN_OWNERS = 40;
 
 const tabs = new Map<number, MediaItem[]>();
 const loaded = new Map<number, Promise<MediaItem[]>>();
 const persistTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+const detectedTabs = new Map<number, DetectedMedia[]>();
+const detectedLoaded = new Map<number, Promise<DetectedMedia[]>>();
+const detectedPersistTimers = new Map<number, ReturnType<typeof setTimeout>>();
+const detectedLocks = new Map<number, Promise<unknown>>();
+
+export interface TabPageMeta {
+  url: string;
+  title: string;
+  poster?: string;
+  favicon?: string;
+}
+
+const tabMeta = new Map<number, TabPageMeta>();
+const originOwners = new Map<string, { tabId: number; at: number }>();
+const recent = new Map<string, number>();
+const manifestPrefixes = new Map<number, Array<{ prefix: string; id: string }>>();
+const segCounts = new Map<string, { tabId: number; id: string; count: number }>();
+let segFlushTimer: ReturnType<typeof setTimeout> | null = null;
+const youtubeReadAt = new Map<number, number>();
+const youtubeRetries = new Map<number, number>();
+
 const session = (api.storage as typeof api.storage & { session?: chrome.storage.StorageArea }).session;
 
 const keyFor = (tabId: number) => `media:${tabId}`;
+const detectedKeyFor = (tabId: number) => `detected:${tabId}`;
 
 /** The page each tab shows (without its #fragment), to tell a single-page app's new view from a scroll. */
 const pages = new Map<number, string>();
@@ -40,6 +116,95 @@ function notify(tabId: number): void {
   }
 }
 
+function updateBadge(tabId: number): void {
+  const mediaCount = streamRowCount(tabs.get(tabId) ?? []);
+  const detectedCount = groupDetections(detectedTabs.get(tabId) ?? []).length;
+  setTabCount(tabId, Math.max(mediaCount, detectedCount));
+}
+
+function withDetectedLock<T>(tabId: number, fn: () => Promise<T>): Promise<T> {
+  const prev = detectedLocks.get(tabId) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  detectedLocks.set(tabId, next.catch(() => undefined));
+  return next;
+}
+
+function seen(key: string, ttlMs = 30_000): boolean {
+  const now = Date.now();
+  if (recent.size > 900) {
+    for (const [k, t] of recent) {
+      if (now - t > 180_000) recent.delete(k);
+    }
+  }
+  const previous = recent.get(key);
+  if (previous && now - previous < ttlMs) return true;
+  recent.set(key, now);
+  return false;
+}
+
+function originOf(value: string | undefined | null): string | undefined {
+  if (!value) return undefined;
+  try {
+    return new URL(value).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function noteRequestOrigin(origin: string | undefined, tabId: number): void {
+  if (!origin || !/^https?:\/\//i.test(origin)) return;
+  if (originOwners.size >= MAX_ORIGIN_OWNERS) {
+    const now = Date.now();
+    for (const [key, entry] of originOwners) {
+      if (now - entry.at > ORIGIN_TTL_MS) originOwners.delete(key);
+    }
+    if (originOwners.size >= MAX_ORIGIN_OWNERS && !originOwners.has(origin)) {
+      let oldestKey: string | undefined;
+      let oldestAt = Infinity;
+      for (const [key, entry] of originOwners) {
+        if (entry.at < oldestAt) {
+          oldestAt = entry.at;
+          oldestKey = key;
+        }
+      }
+      if (oldestKey) originOwners.delete(oldestKey);
+    }
+  }
+  const entry = originOwners.get(origin);
+  if (entry && entry.tabId === tabId) {
+    entry.at = Date.now();
+    return;
+  }
+  originOwners.set(origin, { tabId, at: Date.now() });
+}
+
+/**
+ * Resolve the tab that owns a request. Requests from page workers (dedicated,
+ * shared, or service) arrive with `tabId === -1`; attaching them via `originOwners`
+ * (verified against the live tab's origin) keeps manifest detection working on
+ * sites like Twitch whose player fetches inside a worker.
+ */
+async function resolveRequestTabId(details: {
+  tabId: number;
+  url: string;
+  initiator?: string;
+  documentUrl?: string;
+}): Promise<number | null> {
+  if (details.tabId >= 0) {
+    noteRequestOrigin(originOf(details.documentUrl ?? details.initiator) ?? originOf(details.url), details.tabId);
+    return details.tabId;
+  }
+  const origin = originOf(details.initiator) ?? originOf(details.documentUrl) ?? originOf(details.url);
+  const mapped = origin ? originOwners.get(origin) : undefined;
+  if (!mapped || Date.now() - mapped.at > ORIGIN_TTL_MS) return null;
+  const liveTab = await tabInfo(mapped.tabId);
+  const liveOrigin = originOf(liveTab?.url ?? tabMeta.get(mapped.tabId)?.url);
+  if (!liveOrigin || liveOrigin !== origin) return null;
+  return mapped.tabId;
+}
+
+// ---- Prism MediaItem[] store ----------------------------------------------------
+
 /** The tab's media list (loads from session storage after a worker restart). */
 export function getTabMedia(tabId: number): Promise<MediaItem[]> {
   const mem = tabs.get(tabId);
@@ -49,7 +214,6 @@ export function getTabMedia(tabId: number): Promise<MediaItem[]> {
     p = (session ? session.get(keyFor(tabId)) : Promise.resolve({} as Record<string, unknown>))
       .then((r) => {
         const list = (r[keyFor(tabId)] as MediaItem[] | undefined) ?? [];
-        // Items sniffed while loading take precedence.
         const cur = tabs.get(tabId);
         const merged = cur ? cur.reduce((acc, m) => addMedia(acc, m).list, list) : list;
         tabs.set(tabId, merged);
@@ -75,60 +239,1034 @@ function persist(tabId: number): void {
   );
 }
 
-export function clearTab(tabId: number, keepUrl?: string): void {
-  const cur = tabs.get(tabId) ?? [];
-  const kept = keepUrl ? cur.filter((m) => m.url === keepUrl) : [];
-  tabs.set(tabId, kept);
-  persist(tabId);
-  setTabCount(tabId, streamRowCount(kept));
-  if (cur.length !== kept.length) notify(tabId);
-}
-
 async function record(tabId: number, item: MediaItem): Promise<void> {
   const cur = await getTabMedia(tabId);
   const { list, changed } = addMedia(cur, item);
   if (!changed) return;
   tabs.set(tabId, list);
   persist(tabId);
-  setTabCount(tabId, streamRowCount(list));
+  updateBadge(tabId);
   // HLS segments never show in the popup: only what does is worth a refresh.
   if (item.kind !== 'segment') notify(tabId);
 }
+
+// ---- Moss DetectedMedia[] store -------------------------------------------------
+
+/** Loads the tab's Moss `DetectedMedia[]` list (hydrating from `storage.session` on SW restart). */
+export function getTabDetected(tabId: number): Promise<DetectedMedia[]> {
+  if (tabId < 0) return Promise.resolve([]);
+  const mem = detectedTabs.get(tabId);
+  if (mem) return Promise.resolve(mem);
+  let p = detectedLoaded.get(tabId);
+  if (!p) {
+    p = (session ? session.get(detectedKeyFor(tabId)) : Promise.resolve({} as Record<string, unknown>))
+      .then((r) => {
+        const stored = (r[detectedKeyFor(tabId)] as DetectedMedia[] | undefined) ?? [];
+        const cur = detectedTabs.get(tabId);
+        if (!cur?.length) {
+          detectedTabs.set(tabId, stored);
+          return stored;
+        }
+        const merged = stored.slice();
+        for (const item of cur) {
+          const idx = merged.findIndex((x) => x.id === item.id);
+          if (idx >= 0) merged[idx] = mergeDetection(merged[idx]!, item);
+          else merged.unshift(item);
+        }
+        detectedTabs.set(tabId, merged);
+        return merged;
+      })
+      .catch(() => detectedTabs.get(tabId) ?? [])
+      .finally(() => detectedLoaded.delete(tabId));
+    detectedLoaded.set(tabId, p);
+  }
+  return p;
+}
+
+/** Returns grouped detections (`MediaGroup[]`) for the given tab. */
+export async function getTabGroups(tabId: number): Promise<MediaGroup[]> {
+  return groupDetections(await getTabDetected(tabId));
+}
+
+export function getTabPageMeta(tabId: number): TabPageMeta | undefined {
+  return tabMeta.get(tabId);
+}
+
+function persistDetected(tabId: number): void {
+  clearTimeout(detectedPersistTimers.get(tabId));
+  detectedPersistTimers.set(
+    tabId,
+    setTimeout(() => {
+      detectedPersistTimers.delete(tabId);
+      const list = detectedTabs.get(tabId) ?? [];
+      if (!session) return;
+      (list.length ? session.set({ [detectedKeyFor(tabId)]: list }) : session.remove(detectedKeyFor(tabId))).catch(() => {});
+    }, 250),
+  );
+}
+
+function sortDetected(items: DetectedMedia[]): void {
+  items.sort((a, b) => {
+    const am = a.kind === 'hls' || a.kind === 'dash' ? 1 : 0;
+    const bm = b.kind === 'hls' || b.kind === 'dash' ? 1 : 0;
+    if (am !== bm) return bm - am;
+    return b.lastSeenAt - a.lastSeenAt;
+  });
+}
+
+async function updateDetected(
+  tabId: number,
+  mutator: (items: DetectedMedia[]) => boolean | void,
+  opts: { notifyChange?: boolean } = {},
+): Promise<DetectedMedia[]> {
+  return withDetectedLock(tabId, async () => {
+    const cur = (await getTabDetected(tabId)).slice();
+    const changed = mutator(cur);
+    if (cur.length > MAX_DETECTED_ITEMS) cur.length = MAX_DETECTED_ITEMS;
+    detectedTabs.set(tabId, cur);
+    persistDetected(tabId);
+    if (changed !== false) {
+      updateBadge(tabId);
+      if (opts.notifyChange) notify(tabId);
+    }
+    return cur;
+  });
+}
+
+async function addOrMergeDetected(tabId: number, incoming: DetectedMedia): Promise<DetectedMedia> {
+  let result = incoming;
+  let meaningful = false;
+  await updateDetected(
+    tabId,
+    (items) => {
+      const idx = items.findIndex((item) => item.id === incoming.id);
+      if (idx >= 0) {
+        const prev = items[idx]!;
+        result = mergeDetection(prev, incoming);
+        items[idx] = result;
+        meaningful =
+          prev.size !== result.size ||
+          prev.duration !== result.duration ||
+          prev.height !== result.height ||
+          prev.width !== result.width ||
+          prev.hls !== result.hls ||
+          prev.dash !== result.dash ||
+          prev.probeState !== result.probeState;
+      } else {
+        items.unshift(incoming);
+        result = incoming;
+        meaningful = true;
+      }
+      sortDetected(items);
+      return meaningful;
+    },
+    { notifyChange: meaningful },
+  );
+  return result;
+}
+
+function resetTabDetectionState(tabId: number): void {
+  manifestPrefixes.delete(tabId);
+  youtubeReadAt.delete(tabId);
+  youtubeRetries.delete(tabId);
+  for (const [key, entry] of segCounts) {
+    if (entry.tabId === tabId) segCounts.delete(key);
+  }
+  for (const [key] of recent) {
+    if (key.includes(`:${tabId}:`)) recent.delete(key);
+  }
+}
+
+export function clearTabDetected(tabId: number, keepUrl?: string): void {
+  const cur = detectedTabs.get(tabId) ?? [];
+  const kept = keepUrl ? cur.filter((m) => m.url === keepUrl) : [];
+  detectedTabs.set(tabId, kept);
+  persistDetected(tabId);
+  resetTabDetectionState(tabId);
+  updateBadge(tabId);
+  if (cur.length !== kept.length) notify(tabId);
+}
+
+export function clearTab(tabId: number, keepUrl?: string): void {
+  const cur = tabs.get(tabId) ?? [];
+  const kept = keepUrl ? cur.filter((m) => m.url === keepUrl) : [];
+  tabs.set(tabId, kept);
+  persist(tabId);
+  clearTabDetected(tabId, keepUrl);
+  updateBadge(tabId);
+  if (cur.length !== kept.length) notify(tabId);
+}
+
+export const clearTabMedia = clearTab;
+
+// ---- Segment collapsing ---------------------------------------------------------
+
+function registerManifestPrefix(tabId: number, manifestUrl: string, extraUrls: string[], id: string): void {
+  const list = manifestPrefixes.get(tabId) ?? [];
+  for (const url of [manifestUrl, ...extraUrls]) {
+    if (!url) continue;
+    try {
+      const parsed = new URL(url);
+      const prefix = `${parsed.origin}${parsed.pathname.slice(0, parsed.pathname.lastIndexOf('/') + 1)}`;
+      const existing = list.findIndex((entry) => entry.prefix === prefix);
+      if (existing >= 0) list.splice(existing, 1);
+      list.push({ prefix, id });
+    } catch {
+      /* ignore invalid */
+    }
+  }
+  manifestPrefixes.set(tabId, list.slice(-60));
+}
+
+function noteSegment(tabId: number, url: string): void {
+  const list = manifestPrefixes.get(tabId);
+  if (!list?.length) return;
+  let match: { prefix: string; id: string } | undefined;
+  for (const entry of list) {
+    if (url.startsWith(entry.prefix) && (!match || entry.prefix.length >= match.prefix.length)) match = entry;
+  }
+  if (!match) return;
+  const key = `${tabId}:${match.id}`;
+  const current = segCounts.get(key);
+  if (current) current.count++;
+  else segCounts.set(key, { tabId, id: match.id, count: 1 });
+  scheduleSegFlush();
+}
+
+function scheduleSegFlush(): void {
+  if (segFlushTimer) return;
+  segFlushTimer = setTimeout(() => {
+    segFlushTimer = null;
+    void flushSegments();
+  }, 2000);
+}
+
+async function flushSegments(): Promise<void> {
+  const entries = [...segCounts.values()];
+  segCounts.clear();
+  if (!entries.length) return;
+  await Promise.all(
+    entries.map((entry) =>
+      updateDetected(
+        entry.tabId,
+        (items) => {
+          const item = items.find((i) => i.id === entry.id);
+          if (!item) return false;
+          item.requestCount = (item.requestCount ?? 0) + entry.count;
+          return true;
+        },
+        { notifyChange: false },
+      ).catch(() => undefined),
+    ),
+  );
+}
+
+// ---- Tab context & base detection -----------------------------------------------
+
+async function ensureTabMeta(tabId: number, fallbackUrl?: string): Promise<TabPageMeta> {
+  let meta = tabMeta.get(tabId);
+  if (!meta || (!meta.url && fallbackUrl)) {
+    const tab = await tabInfo(tabId);
+    const url = tab?.url || fallbackUrl || meta?.url || '';
+    meta = {
+      url,
+      title: tab?.title || meta?.title || '',
+      poster: meta?.poster,
+      favicon: tab?.favIconUrl || meta?.favicon,
+    };
+    tabMeta.set(tabId, meta);
+  }
+  return meta;
+}
+
+function baseDetection(
+  tabId: number,
+  meta: TabPageMeta,
+  kind: DetectedMedia['kind'],
+  url: string,
+  origin: DetectedMedia['origin'],
+  headers?: Record<string, string>,
+): DetectedMedia {
+  const now = Date.now();
+  return {
+    id: detectionId(kind, url),
+    tabId,
+    url,
+    kind,
+    origin,
+    pageUrl: meta.url,
+    pageTitle: meta.title,
+    host: hostOf(meta.url) || hostOf(url),
+    title: meta.title || hostOf(meta.url) || 'Media',
+    thumbnail: meta.poster,
+    discoveredAt: now,
+    lastSeenAt: now,
+    probeState: kind === 'direct' || kind === 'audio' ? 'pending' : undefined,
+    supported: true,
+    ...(headers && Object.keys(headers).length ? { headers } : {}),
+  };
+}
+
+// ---- Manifest & Direct Probing --------------------------------------------------
+
+function hlsInfoFromMedia(url: string, media: ReturnType<typeof parseHlsMediaPlaylist>): HlsInfo {
+  return {
+    masterUrl: url,
+    variants: [],
+    audio: [],
+    subtitles: [],
+    media,
+    isLive: media.isLive,
+    duration: media.duration,
+    segmentFormat: hlsSegmentFormat(media),
+    drm: media.encryption === 'unsupported',
+    drmReason: media.drmReason,
+  };
+}
+
+async function addSkeletalManifest(
+  tabId: number,
+  manifestUrl: string,
+  contentTypeHint: string | undefined,
+  meta: TabPageMeta,
+  headers?: Record<string, string>,
+  fetchError?: string,
+): Promise<void> {
+  const guessed = classifyUrl(manifestUrl, contentTypeHint);
+  const kind = guessed.isManifest ?? (guessed.kind === 'hls' ? 'hls' : undefined);
+  if (kind === 'dash') {
+    const detection = baseDetection(tabId, meta, 'dash', manifestUrl, 'network', headers);
+    detection.dash = { mpdUrl: manifestUrl, video: [], audio: [], text: [], isLive: false };
+    detection.probeState = 'failed';
+    if (fetchError) detection.error = fetchError;
+    detection.title = meta.title || 'DASH stream';
+    const saved = await addOrMergeDetected(tabId, detection);
+    registerManifestPrefix(tabId, manifestUrl, [], saved.id);
+    return;
+  }
+  if (kind !== 'hls') return;
+  const detection = baseDetection(tabId, meta, 'hls', manifestUrl, 'network', headers);
+  detection.hls = { masterUrl: manifestUrl, variants: [], audio: [], subtitles: [] };
+  detection.probeState = 'failed';
+  detection.error = 'Playlist could not be read from this context' + (fetchError ? ` (${fetchError})` : '');
+  detection.title = meta.title || 'HLS stream';
+  const saved = await addOrMergeDetected(tabId, detection);
+  registerManifestPrefix(tabId, manifestUrl, [], saved.id);
+}
+
+async function processDash(
+  tabId: number,
+  manifestUrl: string,
+  text: string,
+  meta: TabPageMeta,
+  headers?: Record<string, string>,
+): Promise<void> {
+  let dash;
+  try {
+    dash = parseDashManifest(text, manifestUrl);
+  } catch {
+    return;
+  }
+  const top = dash.video[0];
+  const detection = baseDetection(tabId, meta, 'dash', manifestUrl, 'network', headers);
+  detection.dash = dash;
+  detection.duration = dash.duration;
+  detection.isLive = dash.isLive;
+  detection.width = top?.width;
+  detection.height = top?.height;
+  detection.drm = dash.drm;
+  detection.drmReason = dash.drmReason;
+  detection.unsupportedReason = dash.unsupported;
+  detection.supported = !dash.drm && !dash.unsupported && !dash.isLive;
+  detection.error = dash.unsupported;
+  detection.probeState = 'done';
+  detection.title = meta.title || 'DASH stream';
+  const saved = await addOrMergeDetected(tabId, detection);
+  registerManifestPrefix(
+    tabId,
+    manifestUrl,
+    [...dash.video, ...dash.audio, ...dash.text].map((r) => r.baseUrl),
+    saved.id,
+  );
+}
+
+async function processHls(
+  tabId: number,
+  manifestUrl: string,
+  text: string,
+  meta: TabPageMeta,
+  headers?: Record<string, string>,
+): Promise<void> {
+  let parsed;
+  try {
+    parsed = parseHlsPlaylist(text, manifestUrl);
+  } catch {
+    return;
+  }
+  let info: HlsInfo;
+  if (parsed.type === 'master') {
+    info = parsed.info;
+    const best = info.variants[0];
+    if (best) {
+      const mediaFetch = await fetchTextResource(best.url, { referer: meta.url || undefined, headers });
+      if (mediaFetch.ok) {
+        try {
+          const media = parseHlsMediaPlaylist(mediaFetch.text, best.url);
+          info.media = media;
+          info.isLive = media.isLive;
+          info.duration = media.duration;
+          info.segmentFormat = hlsSegmentFormat(media);
+          if (media.encryption === 'unsupported' && !info.drmReason) {
+            info.drm = true;
+            info.drmReason = media.drmReason;
+          }
+        } catch {
+          /* keep master metadata */
+        }
+      }
+    }
+  } else {
+    info = hlsInfoFromMedia(manifestUrl, parsed.playlist);
+  }
+
+  const best = info.variants[0];
+  const detection = baseDetection(tabId, meta, 'hls', manifestUrl, 'network', headers);
+  detection.hls = info;
+  detection.duration = info.duration;
+  detection.isLive = info.isLive;
+  detection.width = best?.width;
+  detection.height = best?.height;
+  detection.fps = best?.fps;
+  detection.drm = Boolean(info.drm);
+  detection.drmReason = info.drmReason;
+  detection.segmentCount = info.media?.segments.length;
+  detection.codecs = best?.codecs;
+  detection.probeState = 'done';
+  detection.supported = !info.drm && !info.isLive;
+  detection.unsupportedReason = info.drm ? info.drmReason : info.isLive ? 'Live stream' : undefined;
+  detection.title = meta.title || 'HLS stream';
+  const saved = await addOrMergeDetected(tabId, detection);
+  registerManifestPrefix(
+    tabId,
+    manifestUrl,
+    [
+      ...info.variants.map((v) => v.url),
+      ...info.audio.map((a) => a.url ?? ''),
+      ...info.subtitles.map((s) => s.url ?? ''),
+    ],
+    saved.id,
+  );
+}
+
+async function processManifest(
+  tabId: number,
+  manifestUrl: string,
+  contentTypeHint?: string,
+  headers?: Record<string, string>,
+): Promise<void> {
+  const st = await getState();
+  const meta = await ensureTabMeta(tabId);
+  if (isExcluded([manifestUrl, meta.url, headers?.Referer], st.settings.excludedSites)) return;
+  if (isYouTubeUrl(meta.url) && isYouTubeMediaUrl(manifestUrl)) return;
+
+  if (locksAccount(manifestUrl, meta.url, headers?.Referer)) {
+    if (seen(`manifest:${tabId}:${manifestUrl}`, 20_000)) return;
+    await addSkeletalManifest(tabId, manifestUrl, contentTypeHint, meta, headers, 'Account-protected site');
+    return;
+  }
+
+  if (seen(`manifest:${tabId}:${manifestUrl}`, 20_000)) return;
+
+  const referer = headers?.Referer || meta.url || undefined;
+  const fetched = await fetchTextResource(manifestUrl, { referer, headers });
+  if (!fetched.ok || !fetched.text.trim()) {
+    await addSkeletalManifest(tabId, manifestUrl, contentTypeHint, meta, headers, fetched.error);
+    return;
+  }
+  const text = fetched.text;
+  const looksDash = /<MPD[\s>]/i.test(text) || /dash\+xml/i.test(contentTypeHint ?? '');
+  const looksHls = /#EXTM3U/i.test(text) || /mpegurl/i.test(contentTypeHint ?? '');
+  if (!looksHls && !looksDash) {
+    const guessed = classifyUrl(manifestUrl, contentTypeHint);
+    if (guessed.isManifest === 'dash') return processDash(tabId, manifestUrl, text, meta, headers);
+    if (guessed.isManifest === 'hls') return processHls(tabId, manifestUrl, text, meta, headers);
+    return;
+  }
+  if (looksDash && !looksHls) {
+    await processDash(tabId, manifestUrl, text, meta, headers);
+    return;
+  }
+  await processHls(tabId, manifestUrl, text, meta, headers);
+}
+
+async function processDirect(
+  tabId: number,
+  url: string,
+  contentTypeHint?: string,
+  sizeHint?: number,
+  headers?: Record<string, string>,
+): Promise<void> {
+  const st = await getState();
+  const meta = await ensureTabMeta(tabId);
+  if (isExcluded([url, meta.url, headers?.Referer], st.settings.excludedSites)) return;
+  if (isYouTubeUrl(meta.url) && isYouTubeMediaUrl(url)) return;
+
+  if (locksAccount(url, meta.url, headers?.Referer)) {
+    if (seen(`direct:${tabId}:${url}`, 30_000)) return;
+    const cls = classifyUrl(url, contentTypeHint);
+    const kind = cls.kind ?? 'direct';
+    const detection = baseDetection(tabId, meta, kind, url, 'network', headers);
+    detection.contentType = contentTypeHint;
+    detection.size = sizeHint;
+    detection.height = heightFromUrl(url);
+    detection.probeState = 'done';
+    await addOrMergeDetected(tabId, detection);
+    return;
+  }
+
+  if (seen(`direct:${tabId}:${url}`, 30_000)) return;
+
+  const classification = classifyUrl(url, contentTypeHint);
+  const referer = headers?.Referer || meta.url || undefined;
+  const fetched = await fetchRangeResource(url, { referer, maxBytes: 512 * 1024, headers });
+  const contentType = fetched.contentType ?? contentTypeHint;
+  const ext = extensionOf(url);
+  let contentKind = classification.kind;
+  if (!contentKind) contentKind = classifyUrl(url, contentType).kind;
+
+  const isMp4 = ext === 'mp4' || ext === 'm4v' || ext === 'mov' || /mp4|quicktime/i.test(contentType ?? '');
+  let mp4Meta = fetched.bytes.length > 0 && isMp4 ? parseMp4Metadata(fetched.bytes) : null;
+  const webmDuration =
+    fetched.bytes.length > 0 && (ext === 'webm' || /webm/i.test(contentType ?? ''))
+      ? parseWebmDuration(fetched.bytes)
+      : undefined;
+
+  if (fetched.bytes.length > 0 && isMp4 && !mp4Meta?.width) {
+    const headBytes = 512 * 1024;
+    const wholeFileKnown = fetched.totalSize !== undefined && fetched.totalSize <= headBytes;
+    if (fetched.ok && !wholeFileKnown) {
+      const tail = await fetchRangeResource(url, { referer, tailBytes: 512 * 1024, headers });
+      if (tail.bytes.length > 0) mp4Meta = parseMp4Tail(tail.bytes) ?? mp4Meta;
+    }
+  }
+
+  const kind = contentKind ?? 'direct';
+  const detection = baseDetection(tabId, meta, kind, url, 'network', headers);
+  detection.contentType = contentType;
+  detection.size = fetched.totalSize ?? sizeHint;
+  detection.probeState = fetched.ok ? 'done' : 'failed';
+  detection.width = mp4Meta?.width;
+  detection.height = mp4Meta?.height ?? heightFromUrl(url);
+  detection.duration = mp4Meta?.durationSec ?? webmDuration;
+  detection.hasAudio = mp4Meta?.hasAudio ?? (kind === 'audio' ? true : undefined);
+  detection.codecs = mp4Meta?.videoCodec ?? mp4Meta?.audioCodec;
+  detection.error = fetched.ok ? undefined : fetched.error;
+  detection.title = meta.title || decodeURIComponent(ext ? `${url.split('/').pop() ?? ''}` : 'Media');
+  if (kind === 'subtitles') {
+    detection.supported = true;
+    detection.probeState = 'done';
+  }
+  await addOrMergeDetected(tabId, detection);
+}
+
+async function processMse(tabId: number, mime: string): Promise<void> {
+  const meta = await ensureTabMeta(tabId);
+  if (isYouTubeUrl(meta.url)) return;
+  const items = await getTabDetected(tabId);
+  const existing = items.find((item) => item.kind === 'blob');
+  const label = mime.replace(/^video\//, '').replace(/^audio\//, '') || 'MediaSource';
+  const detection = baseDetection(tabId, meta, 'blob', `blob:prism-mse:${tabId}`, 'page');
+  detection.title = meta.title || 'MediaSource stream';
+  detection.codecs = mime;
+  detection.contentType = mime;
+  detection.supported = true;
+  detection.probeState = 'done';
+  detection.unsupportedReason =
+    'MediaSource/blob stream. Prism captures the underlying manifest and segments from the network; use the streams above or extensive detection.';
+  detection.error = existing ? undefined : `MSE stream (${label}) — no manifest seen yet`;
+  await addOrMergeDetected(tabId, detection);
+}
+
+async function enrichExistingDetected(
+  tabId: number,
+  url: string,
+  patch: Partial<DetectedMedia>,
+): Promise<void> {
+  await updateDetected(
+    tabId,
+    (items) => {
+      const item = items.find((i) => looseUrlKey(i.url) === looseUrlKey(url));
+      if (!item) return false;
+      let changed = false;
+      if (patch.width && !item.width) {
+        item.width = patch.width;
+        changed = true;
+      }
+      if (patch.height && !item.height) {
+        item.height = patch.height;
+        changed = true;
+      }
+      if (patch.duration && !item.duration) {
+        item.duration = patch.duration;
+        changed = true;
+      }
+      if (patch.poster && !item.thumbnail) {
+        item.thumbnail = patch.poster;
+        changed = true;
+      }
+      if (patch.contentType && !item.contentType) {
+        item.contentType = patch.contentType;
+        changed = true;
+      }
+      if (patch.title && !item.title) {
+        item.title = patch.title;
+        changed = true;
+      }
+      if (patch.ambientLoop && !item.ambientLoop) {
+        item.ambientLoop = true;
+        changed = true;
+      }
+      item.lastSeenAt = Date.now();
+      return changed;
+    },
+    { notifyChange: true },
+  );
+}
+
+async function markAmbientBlob(tabId: number): Promise<void> {
+  await updateDetected(
+    tabId,
+    (items) => {
+      const blob = items.find((item) => item.kind === 'blob');
+      if (!blob || blob.ambientLoop) return false;
+      blob.ambientLoop = true;
+      blob.lastSeenAt = Date.now();
+      return true;
+    },
+    { notifyChange: false },
+  );
+}
+
+// ---- YouTube instant detection & quality reader ---------------------------------
+
+async function upsertYouTubeDetection(
+  tabId: number,
+  pageUrl: string,
+  event: Partial<PageEvent>,
+): Promise<void> {
+  const videoId = youtubeVideoId(pageUrl);
+  if (!videoId) return;
+  const meta = await ensureTabMeta(tabId, pageUrl);
+  await updateDetected(
+    tabId,
+    (items) => {
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i]!.youtube && youtubeVideoId(items[i]!.url) !== videoId) {
+          items.splice(i, 1);
+        }
+      }
+      const existing =
+        items.find((item) => item.youtube && youtubeVideoId(item.url) === videoId) ??
+        items.find((item) => looseUrlKey(item.url) === looseUrlKey(pageUrl));
+      const now = Date.now();
+      const measured = event.width && event.height ? Math.min(event.width, event.height) : event.height;
+      const portrait = event.width && event.height ? event.width < event.height : undefined;
+      const title = youtubeTitle(meta.title) ?? (meta.title || 'YouTube video');
+      const thumbnail = meta.poster ?? youtubeThumbnail(pageUrl);
+
+      if (existing) {
+        let changed = !existing.youtube;
+        existing.youtube = true;
+        if (title && existing.title !== title) {
+          existing.title = title;
+          changed = true;
+        }
+        if (thumbnail && existing.thumbnail !== thumbnail) {
+          existing.thumbnail = thumbnail;
+          changed = true;
+        }
+        if (event.duration && !existing.duration) {
+          existing.duration = event.duration;
+          changed = true;
+        }
+        if (event.width && (!existing.width || event.width > existing.width)) {
+          existing.width = event.width;
+          changed = true;
+        }
+        if (measured && (!existing.height || measured > existing.height)) {
+          existing.height = measured;
+          changed = true;
+        }
+        if (typeof portrait === 'boolean' && existing.portrait !== portrait) {
+          existing.portrait = portrait;
+          changed = true;
+        }
+        existing.hasAudio = true;
+        existing.probeState = 'done';
+        existing.supported = true;
+        existing.lastSeenAt = now;
+        return changed;
+      }
+
+      const seed = baseDetection(tabId, { ...meta, url: pageUrl }, 'direct', pageUrl, 'page');
+      Object.assign(seed, {
+        youtube: true,
+        title,
+        thumbnail,
+        duration: event.duration,
+        width: event.width,
+        height: measured,
+        ...(typeof portrait === 'boolean' ? { portrait } : {}),
+        hasAudio: true,
+        probeState: 'done',
+        supported: true,
+      } satisfies Partial<DetectedMedia>);
+      items.unshift(seed);
+      return true;
+    },
+    { notifyChange: true },
+  );
+}
+
+/**
+ * Inspects YouTube's MAIN-world `movie_player` for its full format/quality list
+ * (union of `getPlayerResponse()` short-side heights and `getAvailableQualityLevels()`).
+ * Throttled at 1.5s when forced (popup/menu open) or 5s normally.
+ */
+export async function refreshTabYouTube(
+  tabId: number,
+  pageUrl: string,
+  force = false,
+): Promise<void> {
+  const videoId = youtubeVideoId(pageUrl);
+  if (!videoId) return;
+
+  const items = await getTabDetected(tabId);
+  let card = items.find((item) => item.youtube && youtubeVideoId(item.url) === videoId);
+  if (!card) {
+    await upsertYouTubeDetection(tabId, pageUrl, { kind: 'media' });
+    card = (await getTabDetected(tabId)).find((item) => item.youtube && youtubeVideoId(item.url) === videoId);
+  }
+  if (!card) return;
+
+  const now = Date.now();
+  if (now - (youtubeReadAt.get(tabId) ?? 0) < (force ? 1_500 : 5_000)) return;
+  youtubeReadAt.set(tabId, now);
+
+  let result: { heights?: number[]; height?: number; portrait?: boolean } | undefined;
+  try {
+    if (api.scripting?.executeScript) {
+      const [injected] = await api.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN' as chrome.scripting.ExecutionWorld,
+        func: readYouTubeQualities,
+        args: [videoId],
+      });
+      result = injected?.result as typeof result;
+    }
+  } catch {
+    /* tab gone or scripting blocked */
+  }
+
+  const heights = result?.heights;
+  const rendered = result?.height;
+  if (!heights?.length) {
+    const attempt = (youtubeRetries.get(tabId) ?? 0) + 1;
+    youtubeRetries.set(tabId, attempt);
+    if (attempt <= 3) {
+      setTimeout(() => {
+        void refreshTabYouTube(tabId, pageUrl, true);
+      }, 1_500 * attempt);
+    }
+    if (!rendered) {
+      try {
+        if (api.scripting?.executeScript) {
+          await api.scripting.executeScript({
+            target: { tabId },
+            world: 'MAIN' as chrome.scripting.ExecutionWorld,
+            func: () => window.dispatchEvent(new Event('prism:rescan')),
+          });
+        }
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+  } else {
+    youtubeRetries.delete(tabId);
+  }
+
+  const cardId = card.id;
+  await updateDetected(
+    tabId,
+    (list) => {
+      const item = list.find((entry) => entry.id === cardId);
+      if (!item) return false;
+      let changed = false;
+      if (heights?.length) {
+        const merged = [...new Set([...(item.qualityHeights ?? []), ...heights])].sort((a, b) => b - a).slice(0, 32);
+        if (JSON.stringify(merged) !== JSON.stringify(item.qualityHeights ?? [])) {
+          item.qualityHeights = merged;
+          changed = true;
+        }
+      }
+      if (rendered && (!item.height || rendered > item.height)) {
+        item.height = rendered;
+        changed = true;
+      }
+      if (typeof result?.portrait === 'boolean' && item.portrait !== result.portrait) {
+        item.portrait = result.portrait;
+        changed = true;
+      }
+      item.lastSeenAt = Date.now();
+      return changed;
+    },
+    { notifyChange: true },
+  );
+}
+
+// ---- Page hook ingestion (from content/index.ts) --------------------------------
+
+export async function handlePageEvent(tabId: number, event: PageEvent, pageUrl?: string): Promise<void> {
+  const st = await getState();
+  const meta = await ensureTabMeta(tabId, pageUrl ?? event.frameUrl);
+  const curPageUrl = meta.url || pageUrl || event.frameUrl || '';
+  if (isExcluded([curPageUrl, event.url], st.settings.excludedSites)) return;
+
+  if (event.kind === 'media' && isYouTubeUrl(curPageUrl)) {
+    await upsertYouTubeDetection(tabId, curPageUrl, event);
+    if (event.width && event.height) {
+      void refreshTabYouTube(tabId, curPageUrl);
+    }
+    return;
+  }
+
+  if (event.kind === 'mse') {
+    if (!st.extensiveDetection) return;
+    await processMse(tabId, event.mime || 'video/mp4');
+    return;
+  }
+
+  if ((event.kind === 'fetch' || event.kind === 'xhr') && !st.extensiveDetection) return;
+
+  const url = event.url;
+  if (!url) return;
+  const ambient = event.kind === 'media' && Boolean(event.muted && (event.loop || event.autoplay));
+
+  if (url.startsWith('blob:')) {
+    if (ambient) await markAmbientBlob(tabId);
+    if (!st.extensiveDetection) return;
+    await processMse(tabId, event.contentType || event.mime || 'video/mp4');
+    return;
+  }
+  if (!isHttpsUrl(url)) return;
+
+  const classification = classifyUrl(url, event.contentType);
+  if (classification.isManifest) {
+    await processManifest(tabId, url, event.contentType, curPageUrl ? { Referer: curPageUrl } : undefined);
+    return;
+  }
+
+  if (event.kind === 'media') {
+    const existing = (await getTabDetected(tabId)).find((item) => looseUrlKey(item.url) === looseUrlKey(url));
+    if (existing) {
+      await enrichExistingDetected(tabId, url, {
+        width: event.width,
+        height: event.height,
+        duration: event.duration,
+        poster: event.poster,
+        contentType: event.contentType,
+        ambientLoop: ambient || undefined,
+      });
+      return;
+    }
+  }
+
+  if (classification.kind) {
+    await processDirect(tabId, url, event.contentType, undefined, curPageUrl ? { Referer: curPageUrl } : undefined);
+    if (event.kind === 'media' && (event.width || event.duration || ambient)) {
+      await enrichExistingDetected(tabId, url, {
+        width: event.width,
+        height: event.height,
+        duration: event.duration,
+        poster: event.poster,
+        ambientLoop: ambient || undefined,
+      });
+    }
+  }
+}
+
+export async function handlePageMeta(
+  tabId: number,
+  meta: PageMeta,
+  isTopFrame = true,
+  senderUrl?: string,
+): Promise<void> {
+  const st = await getState();
+  const prev = await ensureTabMeta(tabId, senderUrl);
+  const pageUrl = meta.url || senderUrl || prev.url;
+  if (!pageUrl || !isHttpsUrl(pageUrl)) return;
+  if (isExcluded([pageUrl], st.settings.excludedSites)) return;
+
+  if (isTopFrame && prev.url && prev.url !== pageUrl && !sameYouTubePage(prev.url, pageUrl)) {
+    clearTab(tabId, pageUrl);
+  }
+
+  const nextMeta: TabPageMeta = {
+    url: isTopFrame || !prev.url ? pageUrl : prev.url,
+    title: meta.title || prev.title,
+    poster: meta.poster || prev.poster,
+    favicon: meta.favicon || prev.favicon,
+  };
+  tabMeta.set(tabId, nextMeta);
+
+  if (meta.title || meta.poster) {
+    await updateDetected(
+      tabId,
+      (items) => {
+        let changed = false;
+        for (const item of items) {
+          if (meta.title && !item.youtube && item.kind !== 'subtitles' && isFilenameTitle(item)) {
+            item.title = meta.title;
+            changed = true;
+          }
+          if (meta.poster && !item.thumbnail && !item.poster) {
+            item.thumbnail = meta.poster;
+            changed = true;
+          }
+        }
+        return changed;
+      },
+      { notifyChange: false },
+    );
+  }
+
+  if (isTopFrame && isYouTubeUrl(pageUrl) && youtubeVideoId(pageUrl)) {
+    await upsertYouTubeDetection(tabId, pageUrl, { kind: 'media' });
+    await refreshTabYouTube(tabId, pageUrl);
+  }
+}
+
+// ---- webRequest & navigation listeners ------------------------------------------
 
 function header(headers: chrome.webRequest.HttpHeader[] | undefined, name: string): string | undefined {
   return headers?.find((h) => h.name.toLowerCase() === name)?.value;
 }
 
+function buildRequestHeaders(requestId: string): Record<string, string> | undefined {
+  const req = requestById(requestId);
+  if (!req) return undefined;
+  const headers: Record<string, string> = {};
+  if (req.referer) headers.Referer = req.referer;
+  if (req.origin) headers.Origin = req.origin;
+  return Object.keys(headers).length ? headers : undefined;
+}
+
+async function onBeforeRequestMoss(d: chrome.webRequest.OnBeforeRequestDetails): Promise<void> {
+  if (!isHttpsUrl(d.url) || isIgnoredMediaUrl(d.url)) return;
+  const tabId = await resolveRequestTabId(d as chrome.webRequest.OnBeforeRequestDetails & { documentUrl?: string });
+  if (tabId === null) return;
+  const cls = classifyUrl(d.url);
+  if (cls.isSegment) {
+    noteSegment(tabId, d.url);
+    return;
+  }
+  if (!cls.kind) return;
+  const headers = buildRequestHeaders(d.requestId);
+  if (cls.isManifest) {
+    await processManifest(tabId, d.url, undefined, headers);
+    return;
+  }
+  await processDirect(tabId, d.url, undefined, undefined, headers);
+}
+
+async function onHeadersReceivedAsync(d: chrome.webRequest.OnHeadersReceivedDetails): Promise<void> {
+  if (d.statusCode < 200 || d.statusCode >= 300) return;
+  if (!isHttpsUrl(d.url) || isIgnoredMediaUrl(d.url)) return;
+  const tabId = await resolveRequestTabId(d as chrome.webRequest.OnHeadersReceivedDetails & { documentUrl?: string });
+  if (tabId === null) return;
+
+  const contentType = header(d.responseHeaders, 'content-type');
+  const size = totalSize(d.statusCode, header(d.responseHeaders, 'content-length'), header(d.responseHeaders, 'content-range'));
+  const headers = buildRequestHeaders(d.requestId);
+  const st = await getState();
+  const meta = await ensureTabMeta(tabId);
+  if (isExcluded([d.url, meta.url, headers?.Referer], st.settings.excludedSites)) return;
+
+  // 1) Prism MediaItem[] pipeline
+  const cls = classifyMedia({ url: d.url, contentType, resourceType: d.type });
+  if (cls) {
+    const item: MediaItem = {
+      key: mediaKey(d.url),
+      url: d.url,
+      kind: cls.kind,
+      streamKind: cls.streamKind,
+      name: mediaName(d.url, cls.kind),
+      ts: Date.now(),
+      ...(contentType ? { mime: contentType.split(';')[0]!.trim() } : {}),
+      ...(size !== undefined && cls.kind !== 'hls' && cls.kind !== 'dash' ? { size } : {}),
+      ...(qualityFromUrl(d.url) ? { quality: qualityFromUrl(d.url)! } : {}),
+      ...(headers ? { headers } : {}),
+      ...((d as { documentUrl?: string }).documentUrl || (d as { initiator?: string }).initiator
+        ? { frameUrl: (d as { documentUrl?: string }).documentUrl ?? (d as { initiator?: string }).initiator! }
+        : {}),
+    };
+    void record(tabId, item);
+  }
+
+  // 2) Moss DetectedMedia[] pipeline (skip top-level HTML-ish document frames unless direct media)
+  if ((contentType ?? '').toLowerCase().startsWith('video/mp2t')) {
+    noteSegment(tabId, d.url);
+    return;
+  }
+  const mossCls = classifyUrl(d.url, contentType);
+  if (mossCls.isSegment) {
+    noteSegment(tabId, d.url);
+    return;
+  }
+  if (mossCls.isManifest) {
+    await processManifest(tabId, d.url, contentType, headers);
+    return;
+  }
+  if (!mossCls.kind) return;
+
+  const existing = (await getTabDetected(tabId)).find((item) => looseUrlKey(item.url) === looseUrlKey(d.url));
+  if (existing && ((size && !existing.size) || (headers && !existing.headers))) {
+    await updateDetected(
+      tabId,
+      (items) => {
+        const item = items.find((i) => i.id === existing.id);
+        if (!item) return false;
+        let changed = false;
+        if (size && !item.size) {
+          item.size = size;
+          changed = true;
+        }
+        if (headers && !item.headers) {
+          item.headers = headers;
+          changed = true;
+        }
+        return changed;
+      },
+      { notifyChange: true },
+    );
+  }
+  await processDirect(tabId, d.url, contentType, size, headers);
+}
+
 export function initSniffer(): void {
+  api.webRequest.onBeforeRequest.addListener(
+    (d) => {
+      void onBeforeRequestMoss(d).catch(() => undefined);
+      return undefined;
+    },
+    { urls: ['<all_urls>'], types: WORKER_SNIFF_TYPES },
+  );
+
   api.webRequest.onHeadersReceived.addListener(
     (d) => {
-      if (d.tabId < 0 || d.statusCode < 200 || d.statusCode >= 300) return;
-      if (isIgnoredMediaUrl(d.url)) return;
-      const contentType = header(d.responseHeaders, 'content-type');
-      const cls = classifyMedia({ url: d.url, contentType, resourceType: d.type });
-      if (!cls) return;
-      // A top-level HTML-ish navigation is never media; a direct .mp4 navigation is.
-      const size = totalSize(d.statusCode, header(d.responseHeaders, 'content-length'), header(d.responseHeaders, 'content-range'));
-      const req = requestById(d.requestId);
-      const headers: Record<string, string> = {};
-      if (req?.referer) headers.Referer = req.referer;
-      if (req?.origin) headers.Origin = req.origin;
-      const item: MediaItem = {
-        key: mediaKey(d.url),
-        url: d.url,
-        kind: cls.kind,
-        streamKind: cls.streamKind,
-        name: mediaName(d.url, cls.kind),
-        ts: Date.now(),
-        ...(contentType ? { mime: contentType.split(';')[0]!.trim() } : {}),
-        ...(size !== undefined && cls.kind !== 'hls' && cls.kind !== 'dash' ? { size } : {}),
-        ...(qualityFromUrl(d.url) ? { quality: qualityFromUrl(d.url)! } : {}),
-        ...(Object.keys(headers).length ? { headers } : {}),
-        ...((d as { documentUrl?: string }).documentUrl || (d as { initiator?: string }).initiator
-          ? { frameUrl: (d as { documentUrl?: string }).documentUrl ?? (d as { initiator?: string }).initiator! }
-          : {}),
-      };
-      void record(d.tabId, item);
+      void onHeadersReceivedAsync(d).catch(() => undefined);
+      return undefined;
     },
     { urls: ['<all_urls>'], types: SNIFF_TYPES },
     ['responseHeaders'],
@@ -138,21 +1276,41 @@ export function initSniffer(): void {
   api.webNavigation?.onCommitted.addListener((d) => {
     if (d.frameId !== 0) return;
     pages.set(d.tabId, pageOf(d.url));
+    tabMeta.set(d.tabId, { url: d.url, title: '' });
     clearTab(d.tabId, d.url);
   });
-  // A single-page app shows another view without loading a page (Dragonchan12, #230): the list
-  // belongs to the view. Only a new address counts, a #fragment change doesn't; nor does the first
-  // change after a worker restart, when the previous address isn't known.
+
+  // A single-page app shows another view without loading a page (#230).
+  // Use `sameYouTubePage` so YouTube `?t=` / `&list=` URL updates do NOT wipe the active YouTube card.
   api.webNavigation?.onHistoryStateUpdated?.addListener((d) => {
     if (d.frameId !== 0) return;
     const page = pageOf(d.url);
     const before = pages.get(d.tabId);
     pages.set(d.tabId, page);
-    if (before !== undefined && before !== page) clearTab(d.tabId, d.url);
+    const curMeta = tabMeta.get(d.tabId);
+    if (curMeta) curMeta.url = d.url;
+    if (before !== undefined && before !== page && !sameYouTubePage(before, d.url)) {
+      clearTab(d.tabId, d.url);
+    }
   });
+
+  api.tabs.onUpdated?.addListener((tabId, changeInfo) => {
+    if (changeInfo.title) {
+      const meta = tabMeta.get(tabId);
+      if (meta) meta.title = changeInfo.title;
+      else tabMeta.set(tabId, { url: '', title: changeInfo.title });
+    }
+  });
+
   api.tabs.onRemoved.addListener((tabId) => {
     tabs.delete(tabId);
+    detectedTabs.delete(tabId);
+    tabMeta.delete(tabId);
     pages.delete(tabId);
-    session?.remove(keyFor(tabId)).catch(() => {});
+    resetTabDetectionState(tabId);
+    for (const [origin, entry] of originOwners) {
+      if (entry.tabId === tabId) originOwners.delete(origin);
+    }
+    session?.remove([keyFor(tabId), detectedKeyFor(tabId)]).catch(() => {});
   });
 }

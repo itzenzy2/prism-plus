@@ -526,6 +526,22 @@ async fn remove_temp_dir(dir: &Path) {
 
 pub(crate) fn choice_is_audio(choice: &serde_json::Value) -> bool {
     choice.get("kind").and_then(|k| k.as_str()) == Some("audio")
+        || choice.get("audioOnly").and_then(|b| b.as_bool()) == Some(true)
+        || choice
+            .get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| id.starts_with("a-"))
+}
+
+fn audio_format_from_id(id: &str) -> Option<AudioFormat> {
+    match id {
+        "a-m4a" => Some(AudioFormat::M4a),
+        "a-mp3" => Some(AudioFormat::Mp3),
+        "a-opus" => Some(AudioFormat::Opus),
+        "a-flac" => Some(AudioFormat::Flac),
+        "a-wav" => Some(AudioFormat::Wav),
+        _ => None,
+    }
 }
 
 /// Extension of the final file for a video choice.
@@ -535,9 +551,15 @@ pub(crate) fn video_ext(
     settings: &Settings,
 ) -> String {
     if choice_is_audio(choice) {
+        let from_id = choice
+            .get("id")
+            .and_then(|v| v.as_str())
+            .and_then(audio_format_from_id)
+            .map(AudioFormat::ext);
         let fmt = choice
             .get("audioFormat")
             .and_then(|v| v.as_str())
+            .or(from_id)
             .or_else(|| options.get("audioFormat").and_then(|v| v.as_str()))
             .unwrap_or(&settings.video.audio_format);
         return fmt.to_string();
@@ -1009,68 +1031,116 @@ impl VideoJob {
             return Err(anyhow!("stopped"));
         }
 
-        self.set(|s| s.detail = Some("Resolving formats".into()));
-        let probe = tokio::select! {
-            r = video.probe(&page_url, &ctx) => r.map_err(|e| anyhow!("{e}"))?,
-            _ = self.cancel.cancelled() => return Err(anyhow!("stopped")),
-        };
-        let mut info = match probe {
-            Probe::Video(info) => info,
-            Probe::Playlist(_) => {
-                return Err(anyhow!(
-                    "This address is a playlist; pick its videos in the video dialog"
-                ));
+        let cache_key = canonical_probe_key(&page_url);
+        let mut reused_cached_probe = false;
+        let mut probe = {
+            let cached = {
+                let st = core.0.state.lock();
+                st.video_probes
+                    .get(&cache_key)
+                    .or_else(|| st.video_probes.get(&page_url))
+                    .filter(|(at, _)| at.elapsed() < VIDEO_JOB_PROBE_REUSE)
+                    .and_then(|(_, v)| serde_json::from_value::<Probe>(v.clone()).ok())
+            };
+            if let Some(p) = cached {
+                reused_cached_probe = true;
+                p
+            } else {
+                self.probe_fresh(core, &page_url, &ctx).await?
             }
         };
-        // The formats for the container asked for (the dialog's, else Settings › Video): the
-        // choice's container is what the file is merged into.
-        info.choices = video.choices(&info, wanted_container(spec.get("options"), &settings));
-        let renamed = adopt_name(core, item, &info, &settings, &page_url);
-        let item = &renamed;
 
-        let opts = output_options(&spec, item, &settings);
-        // The video got shorter since the part was picked: don't save the whole one under its name.
-        if let (Some(s), Some(d)) = (opts.section, info.duration)
-            && s.start + prism_video::section::MIN_LENGTH > d
-        {
-            return Err(anyhow!("The chosen part starts after the end of the video"));
-        }
-        let stored_choice: Option<Choice> = spec
-            .get("choice")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok());
-        let choice = pick_choice(&info.choices, stored_choice.as_ref(), &settings)
-            .ok_or_else(|| anyhow!("No downloadable format (DRM-protected or unsupported)"))?;
-
-        let plan = if settings.video.accelerate {
-            video.plan(&info, &choice, &opts, &ctx)
-        } else {
-            Plan::YtDlp(video.plan_ytdlp_forced(&info, &choice, &opts, &ctx))
-        };
-        match plan {
-            Plan::Accelerated(plan) => match self.run_accelerated(core, item, plan).await {
-                Ok(done) => Ok(done),
-                // Not enough room to put the video together: yt-dlp would download it all again
-                // and fill the disk (#49).
-                Err(e) if e.downcast_ref::<NotEnoughSpace>().is_some() => Err(e),
-                Err(e) if self.stop.lock().is_none() => {
-                    tracing::warn!(
-                        "accelerated video download failed ({e:#}); falling back to yt-dlp"
-                    );
-                    self.handles.lock().clear();
-                    let job = video.plan_ytdlp_forced(&info, &choice, &opts, &ctx);
-                    let done = self.run_ytdlp(core, job).await;
-                    // yt-dlp saved the video by itself: what the first try downloaded is of no
-                    // use now, and its folder would stay next to the video (#108).
-                    if done.is_ok() {
-                        remove_temp_dir(&video_temp_dir(item)).await;
-                    }
-                    done
+        let mut renamed_item: Option<DownloadItem> = None;
+        loop {
+            let mut info = match probe {
+                Probe::Video(info) => info,
+                Probe::Playlist(_) => {
+                    return Err(anyhow!(
+                        "This address is a playlist; pick its videos in the video dialog"
+                    ));
                 }
-                Err(e) => Err(e),
-            },
-            Plan::YtDlp(job) => self.run_ytdlp(core, job).await,
+            };
+            // The formats for the container asked for (the dialog's, else Settings › Video): the
+            // choice's container is what the file is merged into.
+            info.choices = video.choices(&info, wanted_container(spec.get("options"), &settings));
+            let item = renamed_item
+                .get_or_insert_with(|| adopt_name(core, item, &info, &settings, &page_url));
+
+            let opts = output_options(&spec, item, &settings);
+            // The video got shorter since the part was picked: don't save the whole one under its name.
+            if let (Some(s), Some(d)) = (opts.section, info.duration)
+                && s.start + prism_video::section::MIN_LENGTH > d
+            {
+                return Err(anyhow!("The chosen part starts after the end of the video"));
+            }
+            let choice = pick_choice(&info.choices, spec.get("choice"), &settings)
+                .ok_or_else(|| anyhow!("No downloadable format (DRM-protected or unsupported)"))?;
+
+            let plan = if settings.video.accelerate {
+                video.plan(&info, &choice, &opts, &ctx)
+            } else {
+                Plan::YtDlp(video.plan_ytdlp_forced(&info, &choice, &opts, &ctx))
+            };
+            match plan {
+                Plan::Accelerated(plan) => match self.run_accelerated(core, item, plan).await {
+                    Ok(done) => return Ok(done),
+                    // Not enough room to put the video together: yt-dlp would download it all again
+                    // and fill the disk (#49).
+                    Err(e) if e.downcast_ref::<NotEnoughSpace>().is_some() => return Err(e),
+                    Err(e)
+                        if reused_cached_probe
+                            && is_stale_probe_error(&e)
+                            && self.stop.lock().is_none() =>
+                    {
+                        tracing::info!(
+                            "cached probe stream link expired ({e:#}); re-probing fresh"
+                        );
+                        reused_cached_probe = false;
+                        self.handles.lock().clear();
+                        {
+                            let mut st = core.0.state.lock();
+                            st.video_probes.remove(&cache_key);
+                            st.video_probes.remove(&page_url);
+                        }
+                        probe = self.probe_fresh(core, &page_url, &ctx).await?;
+                        continue;
+                    }
+                    Err(e) if self.stop.lock().is_none() => {
+                        tracing::warn!(
+                            "accelerated video download failed ({e:#}); falling back to yt-dlp"
+                        );
+                        self.handles.lock().clear();
+                        let job = video.plan_ytdlp_forced(&info, &choice, &opts, &ctx);
+                        let done = self.run_ytdlp(core, job).await;
+                        // yt-dlp saved the video by itself: what the first try downloaded is of no
+                        // use now, and its folder would stay next to the video (#108).
+                        if done.is_ok() {
+                            remove_temp_dir(&video_temp_dir(item)).await;
+                        }
+                        return done;
+                    }
+                    Err(e) => return Err(e),
+                },
+                Plan::YtDlp(job) => return self.run_ytdlp(core, job).await,
+            }
         }
+    }
+
+    async fn probe_fresh(
+        &self,
+        core: &Core,
+        page_url: &str,
+        ctx: &RequestContext,
+    ) -> Result<Probe> {
+        self.set(|s| s.detail = Some("Resolving formats".into()));
+        let probe = tokio::select! {
+            r = core.0.video.probe(page_url, ctx) => r.map_err(|e| anyhow!("{e}"))?,
+            _ = self.cancel.cancelled() => return Err(anyhow!("stopped")),
+        };
+        if let Ok(val) = serde_json::to_value(&probe) {
+            remember_probe(&mut core.0.state.lock().video_probes, page_url, val);
+        }
+        Ok(probe)
     }
 
     async fn run_accelerated(
@@ -1191,7 +1261,7 @@ impl VideoJob {
                     for (other, _) in &handles {
                         other.cancel(false);
                     }
-                    return Err(anyhow!("{}", e.user_message()));
+                    return Err(wrap_engine_err(e));
                 }
             }
         }
@@ -1397,7 +1467,7 @@ async fn find_part(
 ) -> Result<HashMap<String, PartPiece>> {
     use prism_video::index::{self, IndexError};
     let settings = core.settings();
-    let engine_err = |e: EngineError| anyhow!("{}", e.user_message());
+    let engine_err = wrap_engine_err;
     let mut out = HashMap::new();
     for s in &plan.streams {
         if !matches!(
@@ -1574,28 +1644,189 @@ fn output_options(
     o
 }
 
-/// The stored choice if its formats still exist, else the closest match by height/kind.
-fn pick_choice(choices: &[Choice], stored: Option<&Choice>, settings: &Settings) -> Option<Choice> {
-    if let Some(s) = stored {
-        if let Some(c) = choices.iter().find(|c| c.id == s.id) {
-            return Some(c.clone());
-        }
-        if s.kind == ChoiceKind::Audio {
+fn wrap_engine_err(e: EngineError) -> anyhow::Error {
+    let msg = e.user_message();
+    anyhow::Error::new(e).context(msg)
+}
+
+fn is_stale_probe_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<EngineError>().is_some_and(|e| {
+        matches!(
+            e,
+            EngineError::Http { status: 403 | 410 } | EngineError::LinkExpired
+        )
+    })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ChoiceHint {
+    id: Option<String>,
+    max_height: Option<u32>,
+    portrait: bool,
+    audio_only: bool,
+}
+
+fn parse_choice_hint(val: &serde_json::Value) -> Option<ChoiceHint> {
+    let obj = val.as_object()?;
+    let id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let max_height = obj
+        .get("maxHeight")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
+    let portrait = obj
+        .get("portrait")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let audio_only = obj
+        .get("audioOnly")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if id.is_none() && max_height.is_none() && !audio_only && !portrait {
+        return None;
+    }
+    Some(ChoiceHint {
+        id,
+        max_height,
+        portrait,
+        audio_only,
+    })
+}
+
+fn parse_height_from_id(id: &str) -> Option<u32> {
+    let rest = id.strip_prefix('v').or_else(|| id.strip_prefix('V'))?;
+    let (digits, _) = rest.split_once(['p', 'P'])?;
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn choice_short_side(c: &Choice) -> u32 {
+    match (c.width, c.height) {
+        (Some(w), Some(h)) => w.min(h),
+        (_, Some(h)) => h,
+        (Some(w), None) => w,
+        (None, None) => 0,
+    }
+}
+
+fn choice_quality_dim(c: &Choice, portrait: bool) -> u32 {
+    if portrait {
+        choice_short_side(c)
+    } else {
+        c.height.unwrap_or(0)
+    }
+}
+
+/// The stored choice if its formats still exist, a lightweight hint's closest match, or the
+/// settings default.
+pub(super) fn pick_choice(
+    choices: &[Choice],
+    raw_choice: Option<&serde_json::Value>,
+    settings: &Settings,
+) -> Option<Choice> {
+    if let Some(val) = raw_choice {
+        if let Ok(s) = serde_json::from_value::<Choice>(val.clone()) {
+            if let Some(c) = choices.iter().find(|c| c.id == s.id) {
+                return Some(c.clone());
+            }
+            if s.kind == ChoiceKind::Audio {
+                return choices
+                    .iter()
+                    .find(|c| c.kind == ChoiceKind::Audio && c.audio_format == s.audio_format)
+                    .or_else(|| choices.iter().find(|c| c.kind == ChoiceKind::Audio))
+                    .cloned()
+                    .or(Some(s));
+            }
+            let h = s.height.unwrap_or(u32::MAX);
             return choices
                 .iter()
-                .find(|c| c.kind == ChoiceKind::Audio && c.audio_format == s.audio_format)
-                .or_else(|| choices.iter().find(|c| c.kind == ChoiceKind::Audio))
+                .filter(|c| c.kind == ChoiceKind::Video && c.height.unwrap_or(0) <= h)
+                .find(|c| c.hdr == s.hdr)
+                .or_else(|| choices.iter().find(|c| c.kind == ChoiceKind::Video))
                 .cloned()
-                .or_else(|| Some(s.clone()));
+                .or(Some(s));
         }
-        let h = s.height.unwrap_or(u32::MAX);
-        return choices
-            .iter()
-            .filter(|c| c.kind == ChoiceKind::Video && c.height.unwrap_or(0) <= h)
-            .find(|c| c.hdr == s.hdr)
-            .or_else(|| choices.iter().find(|c| c.kind == ChoiceKind::Video))
-            .cloned()
-            .or_else(|| Some(s.clone()));
+        if let Some(hint) = parse_choice_hint(val) {
+            if let Some(id) = &hint.id
+                && let Some(c) = choices.iter().find(|c| c.id == *id)
+            {
+                return Some(c.clone());
+            }
+            if hint.audio_only
+                || hint
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("a-"))
+            {
+                let wanted_fmt = hint.id.as_deref().and_then(audio_format_from_id);
+                return wanted_fmt
+                    .and_then(|fmt| {
+                        choices
+                            .iter()
+                            .find(|c| c.kind == ChoiceKind::Audio && c.audio_format == Some(fmt))
+                    })
+                    .or_else(|| choices.iter().find(|c| c.kind == ChoiceKind::Audio))
+                    .cloned();
+            }
+            let target_height = if hint.max_height.is_some() {
+                hint.max_height
+            } else if hint
+                .id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case("best") || id.eq_ignore_ascii_case("vbest"))
+            {
+                None
+            } else {
+                hint.id.as_deref().and_then(parse_height_from_id)
+            };
+            let video_rank = |c: &Choice| {
+                (
+                    !c.hdr,
+                    choice_quality_dim(c, hint.portrait),
+                    c.height.unwrap_or(0),
+                    c.fps.map(|f| f.round() as u32).unwrap_or(0),
+                )
+            };
+            if let Some(max_h) = target_height {
+                let under = choices
+                    .iter()
+                    .filter(|c| {
+                        let d = choice_quality_dim(c, hint.portrait);
+                        c.kind == ChoiceKind::Video && d > 0 && d <= max_h
+                    })
+                    .max_by_key(|c| video_rank(c));
+                if let Some(c) = under {
+                    return Some(c.clone());
+                }
+                let closest_above = choices
+                    .iter()
+                    .filter(|c| {
+                        c.kind == ChoiceKind::Video && choice_quality_dim(c, hint.portrait) > 0
+                    })
+                    .min_by_key(|c| {
+                        (
+                            choice_quality_dim(c, hint.portrait),
+                            c.hdr,
+                            std::cmp::Reverse(c.fps.map(|f| f.round() as u32).unwrap_or(0)),
+                        )
+                    });
+                if let Some(c) = closest_above {
+                    return Some(c.clone());
+                }
+            }
+            return choices
+                .iter()
+                .filter(|c| c.kind == ChoiceKind::Video)
+                .max_by_key(|c| video_rank(c))
+                .cloned()
+                .or_else(|| choices.first().cloned());
+        }
     }
     let max = if settings.video.preferred_height == 0 {
         u32::MAX
@@ -1891,14 +2122,69 @@ impl TorrentJob {
 // ----- video probing for the UI & tools -----------------------------------------------------
 
 /// How long a page's probe answers new requests (the in-page menu opening again, the video
-/// window); the download itself still probes fresh.
+/// window).
 pub(crate) const PROBE_REUSE: Duration = Duration::from_secs(600);
+/// How long `VideoJob::run` reuses a recent cached probe before re-probing fresh.
+const VIDEO_JOB_PROBE_REUSE: Duration = Duration::from_secs(300);
 /// How long a probe stays for a format picked later in the in-page menu.
 pub(crate) const PROBE_KEEP: Duration = Duration::from_secs(1800);
 /// Most probes kept at once. One YouTube probe holds every format and caption track (up to a
 /// few MB), and resting the pointer on a video probes it, so browsing a feed kept adding them
 /// (#186).
 const PROBE_CACHE_MAX: usize = 16;
+
+/// Canonical cache key for video probes so YouTube URLs with tracking/playlist/timestamp params
+/// (`&t=`, `&list=`, `&index=`, `&pp=`, `youtu.be/<id>`, `m.youtube.com`) share one cache slot.
+pub(super) fn canonical_probe_key(url: &str) -> String {
+    let Ok(parsed) = Url::parse(url) else {
+        return url.to_string();
+    };
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return url.to_string();
+    };
+    let bare = host
+        .strip_prefix("www.")
+        .or_else(|| host.strip_prefix("m."))
+        .unwrap_or(&host);
+    let is_yt_id = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 32
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    match bare {
+        "youtube.com" | "music.youtube.com" | "youtube-nocookie.com" => {
+            let path = parsed.path();
+            if path == "/watch" || path == "/watch/" {
+                if let Some(id) = parsed
+                    .query_pairs()
+                    .find(|(k, _)| k == "v")
+                    .map(|(_, v)| v.into_owned())
+                    .filter(|id| is_yt_id(id))
+                {
+                    return format!("https://www.youtube.com/watch?v={id}");
+                }
+            } else if let Some(mut segs) = parsed.path_segments()
+                && segs.next() == Some("shorts")
+                && let Some(id) = segs.next().filter(|id| is_yt_id(id))
+            {
+                return format!("https://www.youtube.com/shorts/{id}");
+            }
+        }
+        "youtu.be" => {
+            if let Some(id) = parsed
+                .path_segments()
+                .and_then(|mut s| s.next())
+                .filter(|id| is_yt_id(id))
+            {
+                return format!("https://www.youtube.com/watch?v={id}");
+            }
+        }
+        _ => {}
+    }
+    url.to_string()
+}
 
 /// Keeps a page's probe for reuse, dropping expired ones and, past [`PROBE_CACHE_MAX`], the
 /// oldest.
@@ -1907,8 +2193,9 @@ pub(crate) fn remember_probe(
     page_url: &str,
     probe: serde_json::Value,
 ) {
+    let key = canonical_probe_key(page_url);
     probes.retain(|_, (at, _)| at.elapsed() < PROBE_KEEP);
-    while probes.len() >= PROBE_CACHE_MAX && !probes.contains_key(page_url) {
+    while probes.len() >= PROBE_CACHE_MAX && !probes.contains_key(&key) {
         let Some(oldest) = probes
             .iter()
             .min_by_key(|(_, (at, _))| *at)
@@ -1918,13 +2205,15 @@ pub(crate) fn remember_probe(
         };
         probes.remove(&oldest);
     }
-    probes.insert(page_url.to_string(), (std::time::Instant::now(), probe));
+    probes.insert(key, (std::time::Instant::now(), probe));
 }
 
 fn recent_probe(core: &Core, page_url: &str) -> Option<serde_json::Value> {
+    let key = canonical_probe_key(page_url);
     let st = core.0.state.lock();
     st.video_probes
-        .get(page_url)
+        .get(&key)
+        .or_else(|| st.video_probes.get(page_url))
         .filter(|(at, _)| at.elapsed() < PROBE_REUSE)
         .map(|(_, p)| p.clone())
 }
@@ -1965,11 +2254,12 @@ async fn probe_video_cached(
     if let Some(p) = recent_probe(core, page_url) {
         return Ok(p);
     }
+    let key = canonical_probe_key(page_url);
     let lock = core
         .0
         .probe_locks
         .lock()
-        .entry(page_url.to_string())
+        .entry(key.clone())
         .or_default()
         .clone();
     let res = {
@@ -1987,10 +2277,10 @@ async fn probe_video_cached(
     };
     let mut locks = core.0.probe_locks.lock();
     if locks
-        .get(page_url)
+        .get(&key)
         .is_some_and(|l| Arc::strong_count(l) <= 2)
     {
-        locks.remove(page_url);
+        locks.remove(&key);
     }
     res
 }
@@ -2260,9 +2550,8 @@ mod tests {
         let preset = |h: u32| video(&format!("v{h}"), h);
         let settings = Settings::default();
         let pick = |h: u32| {
-            pick_choice(&choices, Some(&preset(h)), &settings)
-                .unwrap()
-                .id
+            let val = serde_json::to_value(preset(h)).unwrap();
+            pick_choice(&choices, Some(&val), &settings).unwrap().id
         };
         assert_eq!(pick(1080), "a");
         assert_eq!(pick(720), "b");
@@ -2405,5 +2694,139 @@ mod tests {
             &[peer("a:1", 5000), peer("b:2", 1700)],
         );
         assert_eq!((r.speed["a:1"], r.speed["b:2"]), (0, 1000));
+    }
+
+    #[test]
+    fn canonical_probe_key_normalizes_youtube_and_keeps_others() {
+        assert_eq!(
+            canonical_probe_key(
+                "https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=42s&list=PL123&index=2&pp=ygUI"
+            ),
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+        );
+        assert_eq!(
+            canonical_probe_key("https://m.youtube.com/watch?list=PL123&v=aqz-KE-bpKQ"),
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+        );
+        assert_eq!(
+            canonical_probe_key("https://youtu.be/aqz-KE-bpKQ?t=15&si=abc"),
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
+        );
+        assert_eq!(
+            canonical_probe_key("https://www.youtube.com/shorts/aqz-KE-bpKQ?feature=share"),
+            "https://www.youtube.com/shorts/aqz-KE-bpKQ"
+        );
+        assert_eq!(
+            canonical_probe_key("https://vimeo.com/123456?t=10"),
+            "https://vimeo.com/123456?t=10"
+        );
+        assert_eq!(
+            canonical_probe_key("https://www.youtube.com/playlist?list=PL123"),
+            "https://www.youtube.com/playlist?list=PL123"
+        );
+    }
+
+    #[test]
+    fn pick_choice_handles_lightweight_hints() {
+        let video = |id: &str, w: Option<u32>, h: u32, hdr: bool| Choice {
+            id: id.into(),
+            kind: ChoiceKind::Video,
+            width: w,
+            height: Some(h),
+            hdr,
+            ..Default::default()
+        };
+        let audio = |id: &str, fmt: AudioFormat| Choice {
+            id: id.into(),
+            kind: ChoiceKind::Audio,
+            audio_format: Some(fmt),
+            ..Default::default()
+        };
+        let choices = [
+            video("v2160p60-hdr", Some(3840), 2160, true),
+            video("v2160p", Some(3840), 2160, false),
+            video("v1080p60-hdr", Some(1920), 1080, true),
+            video("v1080p60", Some(1920), 1080, false),
+            video("v720p", Some(1280), 720, false),
+            audio("a-mp3", AudioFormat::Mp3),
+            audio("a-m4a", AudioFormat::M4a),
+            audio("a-opus", AudioFormat::Opus),
+            audio("a-flac", AudioFormat::Flac),
+        ];
+        let settings = Settings::default();
+
+        // v1080p hint picks SDR 1080p60 (not HDR).
+        let hint_1080 = serde_json::json!({ "id": "v1080p" });
+        assert_eq!(
+            pick_choice(&choices, Some(&hint_1080), &settings)
+                .unwrap()
+                .id,
+            "v1080p60"
+        );
+
+        // Portrait 1080x1920 matched by maxHeight: 1080 + portrait: true.
+        let portrait_choices = [
+            video("v1920p", Some(1080), 1920, false),
+            video("v1280p", Some(720), 1280, false),
+            video("v854p", Some(480), 854, false),
+        ];
+        let hint_portrait = serde_json::json!({
+            "id": "v1080p",
+            "maxHeight": 1080,
+            "portrait": true,
+            "audioOnly": false
+        });
+        assert_eq!(
+            pick_choice(&portrait_choices, Some(&hint_portrait), &settings)
+                .unwrap()
+                .id,
+            "v1920p"
+        );
+
+        // Audio hints: a-m4a, a-opus, and audioOnly: true without id.
+        let hint_m4a = serde_json::json!({ "id": "a-m4a", "audioOnly": true });
+        assert_eq!(
+            pick_choice(&choices, Some(&hint_m4a), &settings)
+                .unwrap()
+                .id,
+            "a-m4a"
+        );
+        let hint_audio_only = serde_json::json!({ "audioOnly": true });
+        assert_eq!(
+            pick_choice(&choices, Some(&hint_audio_only), &settings)
+                .unwrap()
+                .kind,
+            ChoiceKind::Audio
+        );
+
+        // best / vbest pick highest SDR video choice (2160p, not 2160p60-hdr).
+        for id in ["best", "vbest"] {
+            let hint_best = serde_json::json!({ "id": id });
+            assert_eq!(
+                pick_choice(&choices, Some(&hint_best), &settings)
+                    .unwrap()
+                    .id,
+                "v2160p"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_engine_error_preserves_message_and_stale_detection() {
+        let e403 = wrap_engine_err(EngineError::Http { status: 403 });
+        assert_eq!(
+            e403.to_string(),
+            EngineError::Http { status: 403 }.user_message()
+        );
+        assert!(is_stale_probe_error(&e403));
+
+        let e410 = wrap_engine_err(EngineError::Http { status: 410 });
+        assert!(is_stale_probe_error(&e410));
+
+        let expired = wrap_engine_err(EngineError::LinkExpired);
+        assert!(is_stale_probe_error(&expired));
+
+        let e404 = wrap_engine_err(EngineError::Http { status: 404 });
+        assert!(!is_stale_probe_error(&e404));
     }
 }

@@ -1,0 +1,840 @@
+/**
+ * Pure URL/Content-Type classification, deduplication, multi-variant grouping,
+ * noise scoring, filtering, and presentation formatters.
+ */
+
+import type {
+  DetectedMedia,
+  FilterState,
+  FilterType,
+  GroupBucket,
+  MediaGroup,
+  MediaKind,
+  MediaOption,
+} from './types';
+import { YOUTUBE_UNKNOWN_HEIGHT_CEILING, youtubeQualityLadder } from './youtube';
+
+/* ---------------------------- Classification ---------------------------- */
+
+export interface UrlClassification {
+  kind?: MediaKind;
+  isManifest?: 'hls' | 'dash';
+  isSegment: boolean;
+  ext: string;
+}
+
+const DIRECT_VIDEO_EXT = new Set([
+  'mp4',
+  'm4v',
+  'webm',
+  'mkv',
+  'mov',
+  'avi',
+  'flv',
+  'wmv',
+  'ogv',
+  '3gp',
+  'mpg',
+  'mpeg',
+  'm2ts',
+]);
+const AUDIO_EXT = new Set(['mp3', 'm4a', 'aac', 'oga', 'ogg', 'opus', 'wav', 'flac', 'weba', 'wma']);
+const SUBTITLE_EXT = new Set(['vtt', 'srt', 'ass', 'ssa', 'ttml', 'dfxp']);
+const SEGMENT_EXT = new Set(['ts', 'm4s', 'cmfv', 'cmfa', 'cmft']);
+const IMAGE_EXT = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'ico', 'avif', 'bmp']);
+
+export function extensionOf(url: string): string {
+  try {
+    const path = new URL(url, 'https://example.invalid').pathname;
+    const last = path.split('/').pop() ?? '';
+    const dot = last.lastIndexOf('.');
+    if (dot < 0 || dot === last.length - 1) return '';
+    return last.slice(dot + 1).toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+export function isHttpsUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url);
+}
+
+export function classifyContentType(contentType?: string | null): MediaKind | undefined {
+  if (!contentType) return undefined;
+  const ct = (contentType.split(';')[0] ?? '').trim().toLowerCase();
+  if (!ct) return undefined;
+  if (
+    ct.includes('mpegurl') ||
+    ct === 'application/vnd.apple.mpegurl' ||
+    ct === 'audio/mpegurl' ||
+    ct === 'audio/x-mpegurl'
+  ) {
+    return 'hls';
+  }
+  if (ct === 'application/dash+xml' || ct === 'video/vnd.mpeg.dash.mpd') return 'dash';
+  if (ct === 'video/mp2t' || ct === 'video/iso.segment') return undefined; // segment, not a file
+  if (ct.startsWith('video/')) return 'direct';
+  if (ct.startsWith('audio/')) return 'audio';
+  if (ct === 'text/vtt' || ct === 'application/x-subrip' || ct === 'text/srt') return 'subtitles';
+  return undefined;
+}
+
+export function classifyUrl(url: string, contentType?: string | null): UrlClassification {
+  const ext = extensionOf(url);
+  const fromCt = classifyContentType(contentType);
+
+  if (ext === 'm3u8' || fromCt === 'hls') {
+    return { kind: 'hls', isManifest: 'hls', isSegment: false, ext };
+  }
+  if (ext === 'mpd' || fromCt === 'dash') {
+    return { kind: 'dash', isManifest: 'dash', isSegment: false, ext };
+  }
+  if (SUBTITLE_EXT.has(ext)) {
+    // Subtitle segments inside a subtitles playlist are handled by the parser.
+    return { kind: 'subtitles', isSegment: false, ext };
+  }
+  if (fromCt === 'subtitles') {
+    return { kind: 'subtitles', isSegment: false, ext };
+  }
+  if (SEGMENT_EXT.has(ext) || (contentType ?? '').toLowerCase().startsWith('video/mp2t')) {
+    return { isSegment: true, ext };
+  }
+  if (fromCt === 'direct' || DIRECT_VIDEO_EXT.has(ext)) {
+    return { kind: 'direct', isSegment: false, ext };
+  }
+  if (fromCt === 'audio' || AUDIO_EXT.has(ext)) {
+    return { kind: 'audio', isSegment: false, ext };
+  }
+  if (/^data:video\//i.test(url) || /^blob:/i.test(url)) {
+    return { isSegment: false, ext };
+  }
+  return { isSegment: false, ext };
+}
+
+export function isImageUrl(url: string): boolean {
+  return IMAGE_EXT.has(extensionOf(url));
+}
+
+/** True when a request is likely worth a manifest/probe fetch. */
+export function isInterestingRequest(url: string, contentType?: string | null): boolean {
+  if (!isHttpsUrl(url)) return false;
+  const c = classifyUrl(url, contentType);
+  return Boolean(c.kind) || c.isSegment;
+}
+
+const URL_QUALITY_RE = /(?:^|[._\-/])(2160|1440|1080|720|480|360|240)(?:p|[._\-/]|$)/;
+const URL_QUALITY_QUERY_RE = /^(quality|q|res|resolution|height|p)$/i;
+
+/**
+ * Seed the video height from the URL when the media probe could not read it
+ * (sites that name renditions `clip_480.mp4` or serve them under `/720p/…`).
+ * Direct-file quality menus depend on this label.
+ */
+export function heightFromUrl(url: string): number | undefined {
+  try {
+    const parsed = new URL(url, 'https://example.invalid');
+    const match = URL_QUALITY_RE.exec(parsed.pathname.toLowerCase());
+    const token = match ? Number(match[1]) : undefined;
+    if (token && token >= 240 && token <= 2160) return token;
+    for (const [key, value] of parsed.searchParams) {
+      if (!URL_QUALITY_QUERY_RE.test(key)) continue;
+      const height = Number.parseInt(value, 10);
+      if (Number.isFinite(height) && height >= 240 && height <= 2160) return height;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Strip fragments and normalise a URL for dedupe keys. */
+export function canonicalUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
+/** Remove volatile query params only for the purpose of matching duplicates. */
+export function looseUrlKey(url: string): string {
+  try {
+    const u = new URL(url);
+    u.hash = '';
+    const keep: string[] = [];
+    u.searchParams.forEach((value, key) => {
+      if (/^(token|sig|signature|expires|exp|hdnts|auth|key-pair-id|policy)$/i.test(key)) return;
+      keep.push(`${key}=${value}`);
+    });
+    u.search = keep.length ? `?${keep.join('&')}` : '';
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
+/**
+ * True when a title can only have come from the URL itself — missing, the
+ * placeholder, or the decoded basename with/without extension ("website-v2").
+ * Lets page metadata replace stale filename-derived titles without ever
+ * overwriting a real one.
+ */
+export function isFilenameTitle(item: Pick<DetectedMedia, 'url'> & { title?: string }): boolean {
+  if (!item.title) return true;
+  if (item.title === 'Media') return true;
+  try {
+    const base = decodeURIComponent(new URL(item.url).pathname.split('/').pop() ?? '');
+    return item.title === base || item.title === base.replace(/\.[a-z0-9]{1,5}$/i, '');
+  } catch {
+    return false;
+  }
+}
+
+/* ----------------------------- Deduplication ---------------------------- */
+
+/** Stable, short FNV-1a hash for detection/job IDs. */
+export function fnv1a(input: string): string {
+  let value = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    value ^= input.charCodeAt(i);
+    value = Math.imul(value, 0x01000193) >>> 0;
+  }
+  return value.toString(16).padStart(8, '0');
+}
+
+/**
+ * Stable ID for a detection. Volatile signature parameters are ignored so the
+ * same media request observed twice (or after a URL refresh) collapses.
+ */
+export function detectionId(kind: string, url: string): string {
+  return `d_${fnv1a(`${kind}|${looseUrlKey(url)}`)}`;
+}
+
+/**
+ * Fold a newer observation into the existing detection. Identity, discovery
+ * time and the richest metadata win; a completed probe is never downgraded.
+ */
+export function mergeDetection(existing: DetectedMedia, next: DetectedMedia): DetectedMedia {
+  return {
+    ...existing,
+    ...next,
+    id: existing.id,
+    url: existing.url,
+    discoveredAt: existing.discoveredAt,
+    lastSeenAt: Date.now(),
+    origin: existing.origin === 'network' ? (next.origin ?? existing.origin) : existing.origin,
+    pageUrl: next.pageUrl || existing.pageUrl,
+    pageTitle: next.pageTitle || existing.pageTitle,
+    host: next.host || existing.host,
+    title: next.title && next.title !== next.host ? next.title : existing.title,
+    hls: next.hls ?? existing.hls,
+    dash: next.dash ?? existing.dash,
+    size: next.size ?? existing.size,
+    duration: next.duration ?? existing.duration,
+    width: next.width ?? existing.width,
+    height: next.height ?? existing.height,
+    fps: next.fps ?? existing.fps,
+    qualityHeights: next.qualityHeights ?? existing.qualityHeights,
+    portrait: next.portrait ?? existing.portrait,
+    contentType: next.contentType ?? existing.contentType,
+    hasAudio: next.hasAudio ?? existing.hasAudio,
+    ambientLoop: next.ambientLoop ?? existing.ambientLoop,
+    thumbnail: next.thumbnail ?? existing.thumbnail,
+    drm: next.drm ?? existing.drm,
+    drmReason: next.drmReason ?? existing.drmReason,
+    segmentCount: next.segmentCount ?? existing.segmentCount,
+    requestCount: Math.max(existing.requestCount ?? 0, next.requestCount ?? 0) || existing.requestCount,
+    unsupportedReason: next.unsupportedReason ?? existing.unsupportedReason,
+    probeState: next.probeState === 'done' ? 'done' : (existing.probeState ?? next.probeState),
+    headers: next.headers ?? existing.headers,
+  };
+}
+
+/* ------------------------------- Grouping ------------------------------- */
+
+const AUDIO_CODEC_RE = /(mp4a|aac|opus|ac-3|ec-3|flac|vorbis|mp3)/i;
+const QUALITY_TOKEN_RE =
+  /(^|[._\-/])((?:2160|1440|1080|720|480|360|240)p?|4k|8k|uhd|hd|sd)(?=[._\-/]|$)/gi;
+const QUALITY_QUERY_RE = /^(quality|q|res|resolution|height|width)$/i;
+
+function normalizeTitle(title: string | undefined): string {
+  return (title ?? '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/[|–—]+.*$/, '')
+    .trim();
+}
+
+function pageKey(detection: DetectedMedia): string {
+  return looseUrlKey(detection.pageUrl || detection.pageTitle || '');
+}
+
+/** Strip quality/resolution tokens so `/clip-1080.mp4` and `/720p/clip.mp4` match. */
+function directBaseKey(url: string): string {
+  try {
+    const parsed = new URL(url);
+    parsed.hash = '';
+    parsed.searchParams.forEach((_value, key) => {
+      if (QUALITY_QUERY_RE.test(key)) parsed.searchParams.delete(key);
+    });
+    parsed.pathname = parsed.pathname.replace(QUALITY_TOKEN_RE, '$1');
+    parsed.pathname = parsed.pathname.replace(/[._\-/]{2,}/g, '-');
+    return `${parsed.host}${parsed.pathname}${parsed.search}`.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function durationBucket(duration: number | undefined): string | null {
+  if (duration == null || !Number.isFinite(duration) || duration <= 0) return null;
+  return String(Math.round(duration));
+}
+
+function directGroupKey(detection: DetectedMedia): string {
+  const title = normalizeTitle(detection.title);
+  const base = directBaseKey(detection.url);
+  if (!title || !base) return `solo:${detection.id}`;
+  const duration = durationBucket(detection.duration);
+  return `${pageKey(detection)}|${title}|${duration ?? 'nodur'}|${base}`;
+}
+
+function kindBucket(kind: MediaKind): GroupBucket {
+  if (kind === 'hls' || kind === 'dash' || kind === 'audio' || kind === 'subtitles') return kind;
+  return 'direct';
+}
+
+function codecsHaveAudio(codecs?: string): boolean {
+  return Boolean(codecs && AUDIO_CODEC_RE.test(codecs));
+}
+
+function directHasVideo(detection: DetectedMedia): boolean {
+  if (detection.kind === 'audio' || detection.kind === 'subtitles') return false;
+  if (detection.contentType?.toLowerCase().startsWith('audio/')) return false;
+  return true;
+}
+
+const NOISE_MAX_BYTES = 1_500_000;
+const NOISE_MAX_SECONDS = 5;
+const NOISE_SILENT_MAX_SECONDS = 12;
+
+/**
+ * Ambient asset clips (hero loops, banners, muted short loops) are scored as
+ * noise so they sort below the page's main video. Manifest streams and media
+ * without size/duration signals are never marked noise.
+ */
+export function groupIsNoise(detections: DetectedMedia[]): boolean {
+  const scorable = detections.filter(
+    (detection) =>
+      detection.kind === 'direct' || detection.kind === 'audio' || detection.kind === 'blob',
+  );
+  if (!scorable.length) return false;
+  if (scorable.some((detection) => detection.ambientLoop)) return true;
+  const direct = scorable.filter((detection) => detection.kind !== 'blob');
+  if (!direct.length) return false;
+  if (direct.every((detection) => detection.isLive)) return false;
+  const size = direct.reduce((max, item) => Math.max(max, item.size ?? 0), 0);
+  const duration = direct.reduce((max, item) => Math.max(max, item.duration ?? 0), 0);
+  const hasSize = direct.some((item) => item.size != null);
+  const hasDuration = direct.some((item) => item.duration != null);
+  const allSilent = direct.every((item) => item.hasAudio === false);
+  if (hasSize && size > 0 && size < NOISE_MAX_BYTES) return true;
+  if (hasDuration && duration > 0 && duration < NOISE_MAX_SECONDS) return true;
+  if (hasDuration && allSilent && duration > 0 && duration < NOISE_SILENT_MAX_SECONDS) return true;
+  return false;
+}
+
+/** Best available thumbnail in a group; the primary detection wins. */
+function groupThumbnail(detections: DetectedMedia[]): string | undefined {
+  for (const detection of detections) {
+    if (detection.thumbnail) return detection.thumbnail;
+    if (detection.poster) return detection.poster;
+  }
+  return undefined;
+}
+
+function groupTracks(detection: DetectedMedia): MediaOption[] {
+  const options: MediaOption[] = [];
+  detection.hls?.audio.forEach((track, index) => {
+    if (!track.url) return;
+    options.push({
+      id: `a:${detection.id}:${index}:${track.url}`,
+      role: 'audio',
+      detectionId: detection.id,
+      label: track.name || track.lang || 'Audio',
+      lang: track.lang,
+      url: track.url,
+      isDefault: track.isDefault,
+    });
+  });
+  detection.hls?.subtitles.forEach((track, index) => {
+    if (!track.url) return;
+    options.push({
+      id: `s:${detection.id}:${index}:${track.url}`,
+      role: 'subtitles',
+      detectionId: detection.id,
+      label: track.name || track.lang || 'Subtitles',
+      lang: track.lang,
+      url: track.url,
+      isDefault: track.isDefault,
+    });
+  });
+  return options;
+}
+
+function hlsOptions(detection: DetectedMedia): MediaOption[] {
+  const duration = detection.duration ?? detection.hls?.duration;
+  const variants = detection.hls?.variants ?? [];
+  const audioBitrate = detection.hls?.audio.length ? 128_000 : 0;
+  const video: MediaOption[] = variants.map((variant, index) => {
+    const bandwidth = variant.bandwidth;
+    return {
+      id: `v:${detection.id}:${index}:${variant.url}`,
+      role: 'video',
+      detectionId: detection.id,
+      height: variant.height,
+      fps: variant.fps,
+      bandwidth,
+      size:
+        bandwidth && duration
+          ? Math.round(((bandwidth + audioBitrate) * duration) / 8)
+          : undefined,
+      estimatedSize: Boolean(bandwidth && duration),
+      url: variant.url,
+      codecs: variant.codecs,
+    };
+  });
+  if (!video.length) {
+    video.push({
+      id: `v:${detection.id}:source`,
+      role: 'video',
+      detectionId: detection.id,
+      height: detection.height,
+      bandwidth: undefined,
+      size: detection.size,
+      estimatedSize: false,
+      url: detection.url,
+      codecs: detection.codecs,
+    });
+  }
+  video.sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.bandwidth ?? 0) - (a.bandwidth ?? 0));
+  return [...video, ...groupTracks(detection)];
+}
+
+function dashOptions(detection: DetectedMedia): MediaOption[] {
+  const duration = detection.duration ?? detection.dash?.duration;
+  const video: MediaOption[] = (detection.dash?.video ?? []).map((rep, index) => ({
+    id: `v:${detection.id}:${index}:${rep.id}`,
+    role: 'video',
+    detectionId: detection.id,
+    height: rep.height,
+    fps: rep.fps,
+    bandwidth: rep.bandwidth,
+    size: rep.bandwidth && duration ? Math.round((rep.bandwidth * duration) / 8) : undefined,
+    estimatedSize: Boolean(rep.bandwidth && duration),
+    repId: rep.id,
+    codecs: rep.codecs,
+  }));
+  video.sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.bandwidth ?? 0) - (a.bandwidth ?? 0));
+  const audio: MediaOption[] = (detection.dash?.audio ?? []).map((rep, index) => ({
+    id: `a:${detection.id}:${index}:${rep.id}`,
+    role: 'audio',
+    detectionId: detection.id,
+    label: rep.lang || 'Audio',
+    lang: rep.lang,
+    bandwidth: rep.bandwidth,
+    size: rep.bandwidth && duration ? Math.round((rep.bandwidth * duration) / 8) : undefined,
+    estimatedSize: Boolean(rep.bandwidth && duration),
+    repId: rep.id,
+    codecs: rep.codecs,
+    isDefault: index === 0,
+  }));
+  const subtitles: MediaOption[] = (detection.dash?.text ?? []).map((rep, index) => ({
+    id: `s:${detection.id}:${index}:${rep.id}`,
+    role: 'subtitles',
+    detectionId: detection.id,
+    label: rep.lang || 'Subtitles',
+    lang: rep.lang,
+    repId: rep.id,
+    codecs: rep.codecs,
+    isDefault: index === 0,
+  }));
+  return [...video, ...audio, ...subtitles];
+}
+
+function directOptions(detection: DetectedMedia): MediaOption[] {
+  const isAudio = detection.kind === 'audio';
+  const isSubtitles = detection.kind === 'subtitles';
+  return [
+    {
+      id: `d:${detection.id}`,
+      role: isAudio ? 'audio' : isSubtitles ? 'subtitles' : 'video',
+      detectionId: detection.id,
+      height: detection.height,
+      fps: detection.fps,
+      size: detection.size,
+      estimatedSize: false,
+      url: detection.url,
+      codecs: detection.codecs,
+    },
+  ];
+}
+
+function youtubeOptions(detection: DetectedMedia): MediaOption[] {
+  const advertised = (detection.qualityHeights ?? []).filter(
+    (height) => Number.isFinite(height) && height > 0,
+  );
+  const ceiling = advertised.length ? Math.max(...advertised) : detection.height;
+  const ladder = youtubeQualityLadder(ceiling);
+  const rendered = detection.height && detection.height > 0 ? detection.height : undefined;
+  const selected = rendered
+    ? (ladder.find((height) => height <= rendered) ?? ladder[0])
+    : ladder.includes(YOUTUBE_UNKNOWN_HEIGHT_CEILING)
+      ? YOUTUBE_UNKNOWN_HEIGHT_CEILING
+      : ladder[0];
+  return ladder.map((height) => ({
+    id: `y:${detection.id}:${height}`,
+    role: 'video' as const,
+    detectionId: detection.id,
+    height,
+    url: detection.url,
+    isDefault: height === selected,
+  }));
+}
+
+function buildGroup(
+  key: string,
+  bucket: GroupBucket,
+  detections: DetectedMedia[],
+  options: MediaOption[],
+): MediaGroup {
+  const primary = detections[0];
+  if (!primary) {
+    throw new Error('buildGroup requires at least one detection');
+  }
+  const title =
+    primary.title ||
+    primary.pageTitle ||
+    (() => {
+      try {
+        return decodeURIComponent(new URL(primary.url).pathname.split('/').filter(Boolean).pop() ?? '');
+      } catch {
+        return '';
+      }
+    })() ||
+    'Untitled media';
+  const hls = primary.hls;
+  const dash = primary.dash;
+  const hasVideo =
+    bucket === 'hls'
+      ? Boolean(hls?.variants.length) || !hls?.audio.length
+      : bucket === 'dash'
+        ? Boolean(dash?.video.length) || !dash?.audio.length
+        : detections.some(directHasVideo);
+  const hasAudio =
+    bucket === 'hls'
+      ? Boolean(hls?.audio.length) ||
+        detections.some((item) => item.hasAudio === true) ||
+        Boolean(hls?.variants.some((variant) => codecsHaveAudio(variant.codecs))) ||
+        detections.every((item) => item.hasAudio === undefined)
+      : bucket === 'dash'
+        ? Boolean(dash?.audio.length) || detections.some((item) => item.hasAudio !== false)
+        : detections.some((item) => item.kind === 'audio' || item.hasAudio !== false);
+  return {
+    id: key,
+    bucket,
+    detections,
+    primary,
+    title,
+    pageUrl: primary.pageUrl,
+    host: primary.host,
+    thumbnail: groupThumbnail(detections),
+    duration: primary.duration ?? hls?.duration ?? dash?.duration,
+    isLive: detections.some((item) => item.isLive || item.hls?.isLive),
+    drm: detections.some((item) => item.drm),
+    hasVideo,
+    hasAudio,
+    noisy: groupIsNoise(detections),
+    options,
+  };
+}
+
+/** Return one card per distinct video/manifest. */
+export function groupDetections(detections: DetectedMedia[]): MediaGroup[] {
+  const manifestGroups = new Map<string, DetectedMedia[]>();
+  const directGroups = new Map<string, DetectedMedia[]>();
+  const singles: DetectedMedia[] = [];
+
+  for (const detection of detections) {
+    const bucket = kindBucket(detection.kind);
+    if (bucket === 'hls' || bucket === 'dash') {
+      const manifestKey =
+        bucket === 'hls'
+          ? detection.hls?.masterUrl || looseUrlKey(detection.url)
+          : detection.dash?.mpdUrl || looseUrlKey(detection.url);
+      const key = `manifest:${bucket}:${manifestKey}`;
+      const current = manifestGroups.get(key);
+      if (current) current.push(detection);
+      else manifestGroups.set(key, [detection]);
+    } else if (bucket === 'direct' && detection.kind !== 'blob') {
+      const key = `direct:${directGroupKey(detection)}`;
+      const current = directGroups.get(key);
+      if (current) current.push(detection);
+      else directGroups.set(key, [detection]);
+    } else {
+      singles.push(detection);
+    }
+  }
+
+  const groups: MediaGroup[] = [];
+  for (const [key, items] of manifestGroups) {
+    const primary = items[0];
+    if (!primary) continue;
+    const bucket = primary.kind === 'dash' ? 'dash' : 'hls';
+    const options = bucket === 'hls' ? hlsOptions(primary) : dashOptions(primary);
+    groups.push(buildGroup(key, bucket, items, options));
+  }
+  for (const [key, items] of directGroups) {
+    items.sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || b.lastSeenAt - a.lastSeenAt);
+    const primaryDetection = items[0];
+    if (!primaryDetection) continue;
+    const options = primaryDetection.youtube
+      ? youtubeOptions(primaryDetection)
+      : items.flatMap(directOptions);
+    if (!primaryDetection.youtube) {
+      options.sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.size ?? 0) - (a.size ?? 0));
+    }
+    const group = buildGroup(key, 'direct', items, options);
+    group.detections = items;
+    group.primary = primaryDetection;
+    groups.push(group);
+  }
+  for (const detection of singles) {
+    const bucket = kindBucket(detection.kind);
+    groups.push(
+      buildGroup(
+        `${bucket}:${detection.id}`,
+        bucket,
+        [detection],
+        bucket === 'subtitles' || bucket === 'audio' ? directOptions(detection) : hlsOptions(detection),
+      ),
+    );
+  }
+
+  // YouTube watch pages show exactly one card for the video being watched.
+  const youtubeCards = groups.filter((group) => group.detections.some((d) => d.youtube));
+  if (youtubeCards.length > 0) {
+    return youtubeCards.sort((a, b) => b.primary.lastSeenAt - a.primary.lastSeenAt);
+  }
+
+  return groups.sort((a, b) => {
+    const order: Record<GroupBucket, number> = { hls: 0, dash: 1, direct: 2, audio: 3, subtitles: 4 };
+    const byBucket = order[a.bucket] - order[b.bucket];
+    if (byBucket !== 0) return byBucket;
+    return b.primary.lastSeenAt - a.primary.lastSeenAt;
+  });
+}
+
+/**
+ * The marked default option when the data carries one, else the first
+ * (highest-quality) video option.
+ */
+export function defaultOptionId(group: MediaGroup): string | undefined {
+  const video = group.options.filter((option) => option.role === 'video');
+  const pool = video.length ? video : group.options;
+  return pool.find((option) => option.isDefault)?.id ?? pool[0]?.id;
+}
+
+/** Format size for the quality row, preserving the estimate marker. */
+export function optionSizeLabel(option: MediaOption): string {
+  if (option.size == null || !Number.isFinite(option.size) || option.size <= 0) return '';
+  const bytes = option.size;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index++;
+  }
+  const shown = value >= 100 || index === 0 ? Math.round(value).toString() : value.toFixed(1);
+  return `${option.estimatedSize ? '~' : ''}${shown} ${units[index]}`;
+}
+
+export function maxGroupHeight(group: MediaGroup): number {
+  return Math.max(
+    0,
+    ...group.options.filter((option) => option.role === 'video').map((option) => option.height ?? 0),
+  );
+}
+
+/* ------------------------------ Filtering ------------------------------- */
+
+export const ALL_FILTER_TYPES: FilterType[] = ['hls', 'dash', 'direct', 'audio', 'subtitles'];
+
+export const DEFAULT_FILTERS: FilterState = {
+  types: [...ALL_FILTER_TYPES],
+  minHeight: 0,
+  sort: 'newest',
+};
+
+function groupSize(group: MediaGroup): number {
+  return Math.max(
+    ...group.options.map((option) => option.size ?? 0),
+    ...group.detections.map((detection) => detection.size ?? 0),
+    0,
+  );
+}
+
+export function filterGroups(
+  groups: MediaGroup[],
+  query: string,
+  filter: FilterState,
+): MediaGroup[] {
+  const needle = query.trim().toLowerCase();
+  const types = new Set(filter.types);
+  return groups
+    .filter((group) => types.has(group.bucket as FilterType))
+    .filter((group) => {
+      if (!needle) return true;
+      const haystack = [
+        group.title,
+        group.pageUrl,
+        group.primary.pageTitle,
+        ...group.detections.map((detection) => detection.url),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(needle);
+    })
+    .filter((group) => {
+      if (!filter.minHeight) return true;
+      return group.options.some(
+        (option) => option.role === 'video' && (option.height ?? 0) >= filter.minHeight,
+      );
+    })
+    .sort((a, b) => {
+      // Probable ambient clips always sit below the page's main media,
+      // whatever sort mode is active.
+      const noiseTier = Number(Boolean(a.noisy)) - Number(Boolean(b.noisy));
+      if (noiseTier !== 0) return noiseTier;
+      if (filter.sort === 'resolution') return maxGroupHeight(b) - maxGroupHeight(a);
+      if (filter.sort === 'size') return groupSize(b) - groupSize(a);
+      if (filter.sort === 'duration') return (b.duration ?? 0) - (a.duration ?? 0);
+      return b.primary.lastSeenAt - a.primary.lastSeenAt;
+    });
+}
+
+/* ------------------------------ Formatting ------------------------------ */
+
+export function formatBytes(bytes?: number | null): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return '—';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = bytes / 1024;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i++;
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[i]}`;
+}
+
+export function formatSpeed(bytesPerSecond?: number | null): string {
+  if (!bytesPerSecond || bytesPerSecond <= 0) return '—';
+  return `${formatBytes(bytesPerSecond)}/s`;
+}
+
+export function formatDuration(seconds?: number | null): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '—';
+  const s = Math.round(seconds);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+  return `${m}:${String(sec).padStart(2, '0')}`;
+}
+
+export function formatEta(seconds?: number | null): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return '—';
+  if (seconds < 60) return `${Math.ceil(seconds)}s`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
+  return `${Math.floor(seconds / 3600)}h ${Math.round((seconds % 3600) / 60)}m`;
+}
+
+export function formatRelativeTime(timestamp: number, now = Date.now()): string {
+  const diff = Math.max(0, now - timestamp);
+  const sec = Math.round(diff / 1000);
+  if (sec < 45) return 'just now';
+  const min = Math.round(sec / 60);
+  if (min < 60) return `${min} min ago`;
+  const hrs = Math.round(min / 60);
+  if (hrs < 24) return `${hrs} hr ago`;
+  const days = Math.round(hrs / 24);
+  if (days < 7) return `${days} day${days === 1 ? '' : 's'} ago`;
+  return new Date(timestamp).toLocaleDateString();
+}
+
+export function hostOf(url: string | undefined | null): string {
+  if (!url) return '';
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+export function originOf(url: string | undefined | null): string {
+  if (!url) return '';
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+}
+
+/** Best-effort display name from a media URL. */
+export function fileNameFromUrl(url: string): string {
+  try {
+    const path = new URL(url).pathname;
+    const last = path.split('/').filter(Boolean).pop() ?? '';
+    return decodeURIComponent(last);
+  } catch {
+    return '';
+  }
+}
+
+export function resolutionLabel(width?: number | null, height?: number | null): string | null {
+  if (!height || !Number.isFinite(height) || height <= 0) return null;
+  const effective =
+    width && Number.isFinite(width) && width > 0 ? Math.min(width, height) : height;
+  if (effective >= 4320) return '8K';
+  if (effective >= 2160) return '4K';
+  return `${Math.round(effective)}p`;
+}
+
+export function formatResolution(width?: number | null, height?: number | null): string {
+  return resolutionLabel(width, height) ?? '—';
+}
+
+export function shortKind(kind: string): string {
+  switch (kind) {
+    case 'hls':
+      return 'HLS';
+    case 'dash':
+      return 'DASH';
+    case 'audio':
+      return 'Audio';
+    case 'subtitles':
+      return 'Subs';
+    case 'blob':
+      return 'Stream';
+    default:
+      return 'File';
+  }
+}
+
+export function qualityHeight(quality: string): number | null {
+  const n = Number.parseInt(quality, 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}

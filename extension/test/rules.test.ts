@@ -136,4 +136,15 @@ describe('settings normalization', () => {
     const compact = normalizeSettings({ videoButtonStyle: 'compact' });
     expect(normalizeSettings({ videoButtonStyle: 'huge' }, compact).videoButtonStyle).toBe('compact');
   });
+
+  it('normalizes videoMinDurationSecs and StoredState extension toggles', () => {
+    expect(normalizeSettings({}).videoMinDurationSecs).toBe(0);
+    expect(normalizeSettings({ videoMinDurationSecs: 15.9 }).videoMinDurationSecs).toBe(15);
+    expect(normalizeSettings({ videoMinDurationSecs: -5 }).videoMinDurationSecs).toBe(0);
+    expect(normalizeState(null)).toMatchObject({ extensiveDetection: false, compactPopup: false });
+    expect(normalizeState({ extensiveDetection: true, compactPopup: true })).toMatchObject({
+      extensiveDetection: true,
+      compactPopup: true,
+    });
+  });
 });

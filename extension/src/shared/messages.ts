@@ -1,5 +1,6 @@
 /** Messages between content scripts / popup / options and the background (field `kind`). */
 import type { ElementSource, MediaItem } from './media';
+import type { MediaGroup, MediaOption, PageEvent, PageMeta } from './moss';
 import type { BatchKind, VideoStream } from './protocol';
 import type { StoredState } from './settings';
 
@@ -23,6 +24,14 @@ export interface VideoOption {
   formatId?: string;
   /** For sniffed streams. */
   stream?: VideoStream;
+  maxHeight?: number;
+  portrait?: boolean;
+  audioOnly?: boolean;
+  subtitleUrl?: string;
+  drm?: boolean;
+  drmReason?: string;
+  estimatedSize?: boolean;
+  duration?: number;
 }
 
 export interface VideoOptionsResult {
@@ -47,13 +56,46 @@ export type InternalMessage =
   | { kind: 'setPaused'; paused: boolean }
   | { kind: 'openApp'; page?: 'main' | 'browserIntegration' | 'settings' }
   | { kind: 'syncSettings' }
-  | { kind: 'saveSettings'; settings: unknown };
+  | { kind: 'saveSettings'; settings: unknown }
+  | { kind: 'pageEvent'; event: PageEvent; pageUrl?: string }
+  | { kind: 'pageMeta'; meta: PageMeta }
+  | { kind: 'popupGroups'; tabId: number }
+  | {
+      kind: 'downloadGroupOption';
+      tabId: number;
+      tabUrl?: string;
+      option: MediaOption;
+      group: MediaGroup;
+      overrides?: { audioOnly?: boolean; directFallback?: boolean };
+      audioOnly?: boolean;
+      directFallback?: boolean;
+    }
+  | { kind: 'toggleSiteExcluded'; host: string; excluded?: boolean; tabId?: number }
+  | { kind: 'setExtensiveDetection'; enabled: boolean; tabId?: number }
+  | { kind: 'setCompactPopup'; compact: boolean }
+  | { kind: 'rescanTab'; tabId: number }
+  | { kind: 'hideGroup'; tabId: number; groupId: string }
+  | { kind: 'unhideAllGroups'; tabId: number };
 
 export interface PopupState {
   connection: ConnectionInfo;
   media: MediaItem[];
   state: StoredState;
   tabUrl?: string;
+}
+
+export interface PopupGroupsState {
+  groups: MediaGroup[];
+  hiddenIds: string[];
+  tabId: number;
+  tabUrl: string;
+  pageTitle: string;
+  siteExcluded: boolean;
+  extensiveDetection: boolean;
+  compactPopup: boolean;
+  state: StoredState;
+  connection: ConnectionInfo;
+  appVersion?: string;
 }
 
 export interface ActionResult {

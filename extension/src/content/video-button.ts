@@ -9,6 +9,7 @@ import { icons, prismMark } from '../shared/icons';
 import { type ElementSource, elementSources, linkedinCommentaryPath, linkedinPostPath, postUrl } from '../shared/media';
 import { isVideoSite } from '../shared/rules';
 import type { ActionResult, VideoOption, VideoOptionsResult } from '../shared/messages';
+import { formatDuration, youtubeVideoId } from '../shared/moss';
 import type { VideoButtonStyle } from '../shared/protocol';
 import { FullscreenState } from './fullscreen';
 import { VIDEO_BUTTON_CSS } from './styles';
@@ -31,8 +32,20 @@ function targetOf(v: HTMLVideoElement): Element | null {
   return v;
 }
 
-function eligible(v: HTMLVideoElement, r: DOMRect): boolean {
+function formatOptionDetail(o: VideoOption): string {
+  const base = o.detail ?? '';
+  if (o.duration && Number.isFinite(o.duration) && o.duration > 0) {
+    const dur = formatDuration(o.duration);
+    if (dur !== '—' && !base.includes(dur)) {
+      return base ? `${base} · ${dur}` : dur;
+    }
+  }
+  return base;
+}
+
+function eligible(v: HTMLVideoElement, r: DOMRect, minDurationSecs: number): boolean {
   if (r.width < MIN_W || r.height < MIN_H) return false;
+  if (minDurationSecs > 0 && Number.isFinite(v.duration) && v.duration > 0 && v.duration < minDurationSecs) return false;
   // Small muted autoplay loops without controls are decorative/ads.
   if (v.muted && v.autoplay && v.loop && !v.controls && (r.width < 400 || r.height < 225)) return false;
   // A video the page hides (display, visibility or opacity) but keeps in its layout, like the
@@ -161,6 +174,7 @@ export class VideoButton {
   private contextOnly = false;
   private enabled = false;
   private compact = false;
+  private minDurationSecs = 0;
   private videoSites: string[] = [];
   private observer: MutationObserver | null = null;
   private cache = new Map<string, { at: number; res: Promise<VideoOptionsResult | undefined> }>();
@@ -176,6 +190,14 @@ export class VideoButton {
   setStyle(style: VideoButtonStyle): void {
     this.compact = style === 'compact';
     this.wrap?.classList.toggle('compact', this.compact);
+  }
+
+  /** Minimum video duration in seconds (0 = show on all videos). */
+  setMinDuration(secs: number): void {
+    this.minDurationSecs = Number.isFinite(secs) && secs > 0 ? secs : 0;
+    if (this.current && !eligible(this.current, this.current.getBoundingClientRect(), this.minDurationSecs)) {
+      this.hide(true);
+    }
   }
 
   setEnabled(on: boolean): void {
@@ -370,7 +392,7 @@ export class VideoButton {
       if (!t) continue;
       const r = t.getBoundingClientRect();
       if (!inside(r, x, y)) continue;
-      if (!eligible(v, v.getBoundingClientRect())) continue;
+      if (!eligible(v, v.getBoundingClientRect(), this.minDurationSecs)) continue;
       const key = videoIdentity(v);
       if (this.isDismissed(v, key)) continue;
       found = v;
@@ -427,6 +449,9 @@ export class VideoButton {
     if (!v || !this.host) return;
     const t = targetOf(v);
     if (this.fullscreen.active || !v.isConnected || !t || videoIdentity(v) !== this.currentIdentity) return this.hide(true);
+    if (this.minDurationSecs > 0 && Number.isFinite(v.duration) && v.duration > 0 && v.duration < this.minDurationSecs) {
+      return this.hide(true);
+    }
     const r = t.getBoundingClientRect();
     const vw = document.documentElement.clientWidth || innerWidth;
     const vh = document.documentElement.clientHeight || innerHeight;
@@ -560,20 +585,23 @@ export class VideoButton {
     if (!this.menuOpen) return;
     const session = ++this.menuSession;
     const ctx = this.context();
-    this.menu.innerHTML = `<div class="loading"><span class="spin"></span>${t('findingQualities')}</div>`;
-    // On a video site's single post / video page "Best quality" works right away: the app picks
-    // the best format (within the preferred quality) once it has read the page.
-    const best = this.bestTarget(ctx);
-    if (best) {
-      this.menu.insertAdjacentHTML(
-        'beforeend',
-        `<button class="item" role="menuitem" data-id="best"><span class="ic">${icons.film(18)}</span><span class="tx"><span class="l">${t('bestQuality')}</span><span class="d">${t('downloadBeforeList')}</span></span><span class="go">${icons.download(16)}</span></button>`,
-      );
-      this.menu.querySelector<HTMLButtonElement>('.item[data-id="best"]')!.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (!e.isTrusted) return;
-        void this.choose({ id: 'fmt:best', label: t('bestQuality'), group: 'video', formatId: 'best' }, ctx.title, ctx.key, best);
-      });
+    const isYouTubeWatch = IS_YOUTUBE && Boolean(youtubeVideoId(ctx.pageUrl));
+    if (!isYouTubeWatch) {
+      this.menu.innerHTML = `<div class="loading"><span class="spin"></span>${t('findingQualities')}</div>`;
+      // On a video site's single post / video page "Best quality" works right away: the app picks
+      // the best format (within the preferred quality) once it has read the page.
+      const best = this.bestTarget(ctx);
+      if (best) {
+        this.menu.insertAdjacentHTML(
+          'beforeend',
+          `<button class="item" role="menuitem" data-id="best"><span class="ic">${icons.film(18)}</span><span class="tx"><span class="l">${t('bestQuality')}</span><span class="d">${t('downloadBeforeList')}</span></span><span class="go">${icons.download(16)}</span></button>`,
+        );
+        this.menu.querySelector<HTMLButtonElement>('.item[data-id="best"]')!.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (!e.isTrusted) return;
+          void this.choose({ id: 'fmt:best', label: t('bestQuality'), group: 'video', formatId: 'best' }, ctx.title, ctx.key, best);
+        });
+      }
     }
     const res = await this.options();
     if (session !== this.menuSession) return;
@@ -606,8 +634,10 @@ export class VideoButton {
       if (res.source === 'probe' || g === 'stream' || g === 'element') html += `<div class="group">${label}</div>`;
       for (const o of items) {
         const ic = g === 'audio' ? icons.audio(18) : g === 'stream' ? icons.stream(18) : icons.film(18);
+        const detail = formatOptionDetail(o);
+        const drmBadge = o.drm ? `<span class="tag drm" title="${esc(o.drmReason ?? 'DRM protected')}">DRM</span>` : '';
         rendered.push(o);
-        html += `<button class="item" role="menuitem"><span class="ic">${ic}</span><span class="tx"><span class="l">${esc(o.label)}</span>${o.detail ? `<span class="d">${esc(o.detail)}</span>` : ''}</span><span class="go">${icons.download(16)}</span></button>`;
+        html += `<button class="item" role="menuitem"><span class="ic">${ic}</span><span class="tx"><span class="l-row"><span class="l">${esc(o.label)}</span>${drmBadge}</span>${detail ? `<span class="d">${esc(detail)}</span>` : ''}</span><span class="go">${icons.download(16)}</span></button>`;
       }
     }
     this.menu.innerHTML = html;

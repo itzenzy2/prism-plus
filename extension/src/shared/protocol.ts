@@ -35,6 +35,8 @@ export interface CaptureSettings {
   videoButtonStyle: VideoButtonStyle;
   /** Hosts whose pages are resolved by the app (`probeVideo`, yt-dlp) instead of sniffed streams. */
   videoSites: string[];
+  /** Minimum video duration in seconds for the floating video button (0 = no limit). */
+  videoMinDurationSecs?: number;
 }
 
 export type VideoButtonStyle = 'full' | 'compact';
@@ -183,6 +185,14 @@ export interface VideoRequest {
   cookies?: string;
   userAgent: string;
   incognito: boolean;
+  /** Optional height ceiling (short-side for portrait) for yt-dlp format selection. */
+  maxHeight?: number;
+  /** True when the video is taller than wide (portrait). */
+  portrait?: boolean;
+  /** True when only audio should be downloaded. */
+  audioOnly?: boolean;
+  /** Optional subtitle track URL associated with the video. */
+  subtitleUrl?: string;
 }
 
 export interface VideoReply extends OkReply {

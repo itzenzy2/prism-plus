@@ -74,6 +74,7 @@ export const DEFAULT_SETTINGS: CaptureSettings = {
   showVideoButton: true,
   videoButtonStyle: 'full',
   videoSites: DEFAULT_VIDEO_SITES,
+  videoMinDurationSecs: 0,
 };
 
 const BYPASS_KEYS: BypassKey[] = ['alt', 'shift', 'ctrl', 'meta', 'none'];
@@ -95,6 +96,10 @@ export function normalizeSettings(input: unknown, base: CaptureSettings = DEFAUL
   const p = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
   const bool = (k: keyof CaptureSettings, d: boolean) => (typeof p[k] === 'boolean' ? (p[k] as boolean) : d);
   const minSize = typeof p.minSize === 'number' && Number.isFinite(p.minSize) && p.minSize >= 0 ? Math.floor(p.minSize) : base.minSize;
+  const videoMinDurationSecs =
+    typeof p.videoMinDurationSecs === 'number' && Number.isFinite(p.videoMinDurationSecs) && p.videoMinDurationSecs >= 0
+      ? Math.floor(p.videoMinDurationSecs)
+      : (base.videoMinDurationSecs ?? 0);
   const bypassKey = BYPASS_KEYS.includes(p.bypassKey as BypassKey) ? (p.bypassKey as BypassKey) : base.bypassKey;
   return {
     captureEnabled: bool('captureEnabled', base.captureEnabled),
@@ -107,6 +112,7 @@ export function normalizeSettings(input: unknown, base: CaptureSettings = DEFAUL
     videoButtonStyle:
       p.videoButtonStyle === 'compact' || p.videoButtonStyle === 'full' ? p.videoButtonStyle : base.videoButtonStyle,
     videoSites: stringList(p.videoSites, base.videoSites, (s) => s.toLowerCase().replace(/^\*\./, '')),
+    videoMinDurationSecs,
   };
 }
 
@@ -118,12 +124,22 @@ export interface StoredState {
   /** `app`: settings follow the app (refreshed on every hello); `local`: user edited them in Options. */
   settingsSource: 'app' | 'local';
   appVersion?: string;
+  /** Enable deep MAIN-world fetch/XHR/MSE interception for media detection. */
+  extensiveDetection?: boolean;
+  /** Compact popup layout toggle (extension-only preference). */
+  compactPopup?: boolean;
 }
 
 export const STATE_KEY = 'prism.state';
 
 export function defaultState(): StoredState {
-  return { settings: { ...DEFAULT_SETTINGS }, paused: false, settingsSource: 'app' };
+  return {
+    settings: { ...DEFAULT_SETTINGS },
+    paused: false,
+    settingsSource: 'app',
+    extensiveDetection: false,
+    compactPopup: false,
+  };
 }
 
 export function normalizeState(raw: unknown): StoredState {
@@ -135,5 +151,7 @@ export function normalizeState(raw: unknown): StoredState {
     paused: typeof r.paused === 'boolean' ? r.paused : d.paused,
     settingsSource: r.settingsSource === 'local' ? 'local' : 'app',
     ...(typeof r.appVersion === 'string' ? { appVersion: r.appVersion } : {}),
+    extensiveDetection: typeof r.extensiveDetection === 'boolean' ? r.extensiveDetection : d.extensiveDetection,
+    compactPopup: typeof r.compactPopup === 'boolean' ? r.compactPopup : d.compactPopup,
   };
 }
