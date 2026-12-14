@@ -33,7 +33,17 @@ function targetOf(v: HTMLVideoElement): Element | null {
 }
 
 function formatOptionDetail(o: VideoOption): string {
-  const base = o.detail ?? '';
+  const labelTokens = new Set(
+    (o.label ?? '')
+      .split(/\s*·\s*/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const base = (o.detail ?? '')
+    .split(/\s*·\s*/)
+    .map((s) => s.trim())
+    .filter((s) => s && !labelTokens.has(s.toLowerCase()))
+    .join(' · ');
   if (o.duration && Number.isFinite(o.duration) && o.duration > 0) {
     const dur = formatDuration(o.duration);
     if (dur !== '—' && !base.includes(dur)) {

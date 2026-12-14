@@ -237,9 +237,23 @@ function formatBitrate(bps?: number): string {
   return `${Math.round(bps / 1000)} kbps`;
 }
 
+function joinUniqueSegments(a: string, b: string): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of [...a.split(/\s*·\s*/), ...b.split(/\s*·\s*/)]) {
+    const clean = part.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out.join(' · ');
+}
+
 function formatOptionLabel(opt: MediaOption): string {
   if (opt.detail && opt.label) {
-    return `${opt.label} · ${opt.detail}`;
+    return joinUniqueSegments(opt.label, opt.detail);
   }
   const size = optionSizeLabel(opt);
   const bitrate = !size ? formatBitrate(opt.bandwidth) : '';
