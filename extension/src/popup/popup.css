@@ -9,122 +9,198 @@ main {
   flex-direction: column;
 }
 
-/* ---- Committed Maritime Shell Header ---- */
+/* ---- Unified Maritime Command Bar (44px single-row header + capture + tools) ---- */
 .top {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 12px 14px;
+  gap: 8px;
+  min-height: 44px;
+  padding: 7px 12px;
   background: var(--hdr-bg);
   color: var(--hdr-text);
   border-bottom: 2px solid var(--hdr-rule);
 }
 
-.top .tile {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
+.top-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
 }
 
-.brand {
-  flex: 1;
-  min-width: 0;
+.brand-mark {
+  display: inline-grid;
+  place-items: center;
+  color: #5cc2e3;
+  flex: none;
 }
 
 .brand-title {
-  display: block;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 700;
   letter-spacing: -0.015em;
-  line-height: 1.2;
+  line-height: 1;
   color: var(--hdr-text);
-}
-
-.brand-sub {
-  display: block;
-  font-size: 11.5px;
-  color: var(--hdr-sub);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  margin-top: 1px;
 }
 
-/* Header status pills calibrated against deep maritime slate in both themes */
-.top .chip {
-  background: rgba(255, 255, 255, 0.09);
-  border-color: rgba(255, 255, 255, 0.20);
-  color: #d6e7ee;
+/* Compact connection indicator calibrated against deep maritime header */
+.conn-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 18px;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  flex: none;
 }
 
-.top .chip.ok {
-  background: rgba(66, 199, 154, 0.16);
-  border-color: rgba(66, 199, 154, 0.40);
-  color: #8ae8c8;
+.conn-badge .dot {
+  width: 6px;
+  height: 6px;
 }
 
-.top .chip.ok .dot {
+.conn-badge.ok {
+  padding: 0;
+  background: rgba(73, 207, 159, 0.16);
+  border: 1px solid rgba(73, 207, 159, 0.42);
+}
+
+.conn-badge.ok .dot {
   background: #49cf9f;
 }
 
-.top .chip.bad {
+.conn-badge.unknown {
+  padding: 0;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px dotted rgba(255, 255, 255, 0.30);
+}
+
+.conn-badge.unknown .dot {
+  background: #98b4c2;
+}
+
+.conn-badge.bad {
   background: rgba(242, 124, 124, 0.18);
-  border: 1px dashed rgba(242, 124, 124, 0.52);
+  border: 1px dashed rgba(242, 124, 124, 0.54);
   color: #ffb8b8;
 }
 
-.top .chip.bad .dot {
+.conn-badge.bad .dot {
   background: #f27c7c;
   border-radius: 2px;
 }
 
-.top .chip.unknown {
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px dotted rgba(255, 255, 255, 0.28);
-  color: #c2dae4;
+.top-sep {
+  width: 1px;
+  height: 18px;
+  background: rgba(255, 255, 255, 0.16);
+  flex: none;
 }
 
-.top .chip.unknown .dot {
-  background: #98b4c2;
-}
-
-/* ---- Utility Bar (Distinct Lifted Plane) ---- */
-.toolbar {
+.top-controls {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 9px 14px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--divider);
+  flex: 1;
+  min-width: 0;
 }
 
 .capture-pill {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
+  gap: 7px;
   cursor: pointer;
   min-width: 0;
+  flex: 1;
+}
+
+.top .switch {
+  width: 30px;
+  height: 17px;
+}
+
+.top .switch span {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.top .switch span::after {
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  background: #e6f0f3;
+}
+
+.top .switch input:checked + span {
+  background: #38a8cc;
+}
+
+.top .switch input:checked + span::after {
+  transform: translateX(13px);
+  background: #07161d;
 }
 
 .capture-label {
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
-  color: var(--text);
+  color: var(--hdr-text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .capture-label.is-muted {
-  color: var(--text-2);
+  color: var(--hdr-sub);
   font-weight: 500;
 }
 
 .tool-actions {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
+  flex: none;
+}
+
+.top .btn.tool-btn {
+  width: 26px;
+  height: 26px;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.15);
+  color: #c2dae4;
+}
+
+.top .btn.tool-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.30);
+  color: #ffffff;
+}
+
+.top .btn.tool-btn.is-active,
+.top .btn.tool-btn.is-active:hover:not(:disabled) {
+  background: rgba(56, 168, 204, 0.22);
+  border-color: rgba(92, 194, 227, 0.62);
+  color: #79d4f0;
+}
+
+.top .btn.tool-btn[data-act="toggle-extensive"].is-active,
+.top .btn.tool-btn[data-act="toggle-extensive"].is-active:hover:not(:disabled) {
+  background: rgba(240, 184, 91, 0.20);
+  border-color: rgba(240, 184, 91, 0.62);
+  color: #f3c879;
+}
+
+.top .btn.tool-btn[data-act="toggle-exclude"].is-active,
+.top .btn.tool-btn[data-act="toggle-exclude"].is-active:hover:not(:disabled) {
+  background: rgba(242, 124, 124, 0.20);
+  border-color: rgba(242, 124, 124, 0.62);
+  color: #ffb4b4;
 }
 
 .btn.tool-btn {
@@ -148,28 +224,6 @@ main {
 .btn.tool-btn.is-active:hover:not(:disabled) {
   border-color: var(--primary);
   color: var(--primary);
-}
-
-.btn.tool-btn[data-act="toggle-extensive"].is-active,
-.btn.tool-btn[data-act="toggle-extensive"].is-active:hover:not(:disabled) {
-  background: var(--warn-bg);
-  border-color: var(--warn-border);
-  color: var(--warn);
-}
-
-.btn.tool-btn[data-act="toggle-extensive"].is-active:hover:not(:disabled) {
-  border-color: var(--warn);
-}
-
-.btn.tool-btn[data-act="toggle-exclude"].is-active,
-.btn.tool-btn[data-act="toggle-exclude"].is-active:hover:not(:disabled) {
-  background: var(--bad-bg);
-  border-color: var(--bad-border);
-  color: var(--bad);
-}
-
-.btn.tool-btn[data-act="toggle-exclude"].is-active:hover:not(:disabled) {
-  border-color: var(--bad);
 }
 
 .btn.tool-btn.is-spin svg {
@@ -244,17 +298,44 @@ main {
 .section-title {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.01em;
   color: var(--text-2);
 }
 
+.section-title > span:first-child {
+  flex: none;
+}
+
+.section-host {
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.section-host::before {
+  content: "·";
+  margin-right: 6px;
+  opacity: 0.7;
+}
+
+.section-host[hidden] {
+  display: none;
+}
+
 .count-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: none;
   min-width: 20px;
   height: 19px;
   padding: 0 6px;
@@ -270,6 +351,7 @@ main {
   display: flex;
   align-items: center;
   gap: 4px;
+  flex: none;
 }
 
 .section-actions .btn.tool-btn {
@@ -465,9 +547,9 @@ main {
 .list {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
   padding: 2px 10px 10px;
-  max-height: 376px;
+  max-height: 436px;
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: thin;
@@ -528,15 +610,15 @@ main {
 
 .media-top {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
   min-width: 0;
 }
 
 .thumb {
   position: relative;
-  width: 68px;
-  height: 40px;
+  width: 80px;
+  height: 45px;
   border-radius: var(--radius-xs);
   overflow: hidden;
   background: var(--surface-sunken);
@@ -603,12 +685,13 @@ main {
 .media .name {
   font-size: 13px;
   font-weight: 600;
-  line-height: 1.3;
+  line-height: 1.32;
   letter-spacing: -0.01em;
   color: var(--text);
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .meta-row {
@@ -993,6 +1076,17 @@ main {
   flex: 1;
 }
 
+.foot-ver {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-3);
+  margin-right: 2px;
+}
+
+.foot-ver[hidden] {
+  display: none;
+}
+
 /* ---- Split Action Menu ---- */
 .split-menu {
   position: fixed;
@@ -1107,11 +1201,8 @@ main {
 
 /* ---- Compact Mode ---- */
 html[data-compact="true"] .top {
-  padding: 9px 12px;
-}
-
-html[data-compact="true"] .toolbar {
-  padding: 6px 12px;
+  min-height: 38px;
+  padding: 5px 10px;
 }
 
 html[data-compact="true"] .section-bar {
@@ -1126,6 +1217,17 @@ html[data-compact="true"] .list {
 html[data-compact="true"] .media {
   padding: 7px 9px;
   gap: 6px;
+}
+
+html[data-compact="true"] .media-top {
+  align-items: center;
+}
+
+html[data-compact="true"] .media .name {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 html[data-compact="true"] .thumb {

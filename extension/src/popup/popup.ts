@@ -142,12 +142,15 @@ document.addEventListener('click', (e) => {
 function connectionChipHtml(c: ConnectionInfo, versionFallback?: string): string {
   const ver = c.appVersion || versionFallback;
   if (c.state === 'connected') {
-    return `<span class="chip ok tnum" id="conn" data-state="connected"><span class="dot"></span>${esc(tr('connected', 'Connected'))}${ver ? ` · v${esc(ver)}` : ''}</span>`;
+    const label = `${tr('connected', 'Connected')}${ver ? ` · v${ver}` : ''}`;
+    return `<span class="conn-badge ok" id="conn" data-state="connected" title="${esc(label)}" aria-label="${esc(label)}"><span class="dot"></span></span>`;
   }
   if (c.state === 'unknown') {
-    return `<span class="chip unknown" id="conn" data-state="unknown"><span class="dot"></span>${esc(tr('checking', 'Checking…'))}</span>`;
+    const label = tr('checking', 'Checking…');
+    return `<span class="conn-badge unknown" id="conn" data-state="unknown" title="${esc(label)}" aria-label="${esc(label)}"><span class="dot"></span></span>`;
   }
-  return `<span class="chip bad" id="conn" data-state="${esc(c.state)}"><span class="dot"></span>Prism Plus off</span>`;
+  const label = tr('notConnected', 'Prism Plus off');
+  return `<span class="conn-badge bad" id="conn" data-state="${esc(c.state)}" title="${esc(label)}" aria-label="${esc(label)}"><span class="dot"></span><span>Off</span></span>`;
 }
 
 function alertCardHtml(c: ConnectionInfo): string {
@@ -384,12 +387,19 @@ function renderShell(): void {
   const host = hostOf(state.tabUrl);
 
   app.innerHTML = `
-    <header class="top" id="hdr-slot"></header>
-    <section class="toolbar" id="toolbar-slot"></section>
+    <header class="top">
+      <div class="top-brand" id="hdr-slot"></div>
+      <span class="top-sep" aria-hidden="true"></span>
+      <div class="top-controls" id="toolbar-slot"></div>
+    </header>
     <div id="alert-slot"></div>
     <section class="section" id="media-section">
       <div class="section-bar">
-        <span class="section-title">Media <span class="count-badge tnum" id="media-count">0</span></span>
+        <span class="section-title">
+          <span>Media</span>
+          <span class="count-badge tnum" id="media-count">0</span>
+          <span class="section-host" id="section-host">${esc(host || '')}</span>
+        </span>
         <div class="section-actions">
           <button type="button" id="search-btn" class="btn icon sm tool-btn" data-act="toggle-search" title="Search media (/)" aria-label="Search media" aria-expanded="false">
             ${icons.search(14)}
@@ -421,6 +431,7 @@ function renderShell(): void {
     <footer class="foot">
       <button type="button" class="btn ghost sm" data-act="open">${prismMark(14)}${esc(tr('openPrism', 'Open Prism Plus'))}</button>
       <span class="spacer"></span>
+      <span class="foot-ver tnum" id="app-ver"></span>
       <button type="button" class="btn ghost icon sm" data-act="options" title="${esc(tr('options', 'Options'))}" aria-label="${esc(tr('options', 'Options'))}">${icons.gear(15)}</button>
     </footer>
     <div id="split-menu" class="split-menu" role="menu" hidden></div>
@@ -459,11 +470,6 @@ function renderShell(): void {
     renderMediaList();
   });
 
-  if (host) {
-    const sub = document.querySelector<HTMLElement>('.brand-sub');
-    if (sub) sub.textContent = host;
-  }
-
   renderHeader();
   renderToolbar();
   renderAlert();
@@ -475,14 +481,22 @@ function renderHeader(): void {
   const hdr = document.getElementById('hdr-slot');
   if (!hdr || !state) return;
   const host = hostOf(state.tabUrl);
+  const ver = state.connection.appVersion || state.appVersion;
   hdr.innerHTML = `
-    <span class="tile">${prismMark(17)}</span>
-    <div class="brand">
-      <span class="brand-title">Prism Plus</span>
-      <span class="brand-sub">${esc(host || tr('downloadManager', 'Download manager'))}</span>
-    </div>
+    <span class="brand-mark">${prismMark(17)}</span>
+    <span class="brand-title">Prism Plus</span>
     ${connectionChipHtml(state.connection, state.appVersion)}
   `;
+  const hostEl = document.getElementById('section-host');
+  if (hostEl) {
+    hostEl.textContent = host || '';
+    hostEl.hidden = !host;
+  }
+  const verEl = document.getElementById('app-ver');
+  if (verEl) {
+    verEl.textContent = ver ? `v${ver}` : '';
+    verEl.hidden = !ver;
+  }
 }
 
 function renderToolbar(): void {
@@ -491,15 +505,20 @@ function renderToolbar(): void {
   const st = state.state;
   const capturing = st.settings.captureEnabled && !st.paused;
   const captureText = !st.settings.captureEnabled
-    ? tr('disabledInSettings', 'Capture disabled')
+    ? 'Disabled'
     : st.paused
-      ? tr('capturePaused', 'Capture paused')
-      : tr('captureOn', 'Capture on');
+      ? 'Paused'
+      : 'Capture';
+  const captureTitle = !st.settings.captureEnabled
+    ? tr('disabledInSettings', 'Capture disabled in settings')
+    : st.paused
+      ? tr('capturePaused', 'Capture paused — click to resume')
+      : tr('pauseCapture', 'Capture on — click to pause');
   const host = hostOf(state.tabUrl);
   const canExclude = Boolean(host) && !isRestrictedUrl(state.tabUrl);
 
   bar.innerHTML = `
-    <label class="capture-pill" title="${esc(tr('pauseCapture', 'Pause capture'))}">
+    <label class="capture-pill" title="${esc(captureTitle)}">
       <span class="switch">
         <input type="checkbox" id="capture" ${capturing ? 'checked' : ''} ${st.settings.captureEnabled ? '' : 'disabled'} aria-label="${esc(tr('captureDownloads', 'Capture downloads'))}" />
         <span></span>
