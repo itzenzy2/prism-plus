@@ -425,13 +425,13 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
           </Row>
         </Group>
         <Group title={t("Torrents")}>
-          <Row title="Total upload limit" hint="Shared by all torrents. Zero means unlimited.">
-            <RateField value={s.connection.torrentUploadBps ?? 0} label="Upload limit" onCommit={v => save({ connection: { torrentUploadBps: v } })} />
+          <Row title={t("Total upload limit")} hint={t("Shared by all torrents. Zero means unlimited.")}>
+            <RateField value={s.connection.torrentUploadBps ?? 0} label={t("Upload limit")} onCommit={v => save({ connection: { torrentUploadBps: v } })} />
           </Row>
-          <Row title="Seed until ratio" hint="100% uploads one copy. Zero stops when the download finishes.">
-            <NumberField value={s.connection.torrentSeedPercent ?? 0} min={0} max={10000} suffix="%" label="Seed ratio" onCommit={v => save({ connection: { torrentSeedPercent: v } })} width={100} />
+          <Row title={t("Seed until ratio")} hint={t("100% uploads one copy. Zero stops when the download finishes.")}>
+            <NumberField value={s.connection.torrentSeedPercent ?? 0} min={0} max={10000} suffix="%" label={t("Seed ratio")} onCommit={v => save({ connection: { torrentSeedPercent: v } })} width={100} />
           </Row>
-          <Toggle title="Download pieces sequentially" hint="When off, the first and last pieces of each file get priority." value={s.connection.torrentSequential ?? false} onChange={v => save({ connection: { torrentSequential: v } })} />
+          <Toggle title={t("Download pieces sequentially")} hint={t("When off, the first and last pieces of each file get priority.")} value={s.connection.torrentSequential ?? false} onChange={v => save({ connection: { torrentSequential: v } })} />
           <Row title={t("Extra trackers")} hint={t("Added to every torrent next to its own; private torrents keep only theirs")} align="start">
             <ListField value={s.connection.torrentTrackers ?? []} onCommit={(v) => save({ connection: { torrentTrackers: v } })} label={t("Extra trackers")} placeholder="udp://tracker.example.org:1337/announce" rows={3} />
           </Row>
@@ -1269,7 +1269,7 @@ function Video({ s }: { s: Settings }) {
             width={140}
           />
         </Row>
-        <Toggle title="MP4 fast start" hint="Move metadata to the front for streaming. This adds a disk pass." value={s.video.mp4Faststart ?? false} onChange={v => save({ video: { mp4Faststart: v } })} />
+        <Toggle title={t("MP4 fast start")} hint={t("Move metadata to the front for streaming. This adds a disk pass.")} value={s.video.mp4Faststart ?? false} onChange={v => save({ video: { mp4Faststart: v } })} />
         <Row title={t("Container")}>
           <Segmented size="sm" label={t("Container")} value={s.video.container} onChange={(v) => save({ video: { container: v } })} options={["mp4", "mkv", "webm"].map((c) => ({ value: c, label: c.toUpperCase() }))} />
         </Row>

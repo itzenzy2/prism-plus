@@ -416,10 +416,13 @@ impl TorrentEngine {
         self.session.get(TorrentIdOrHash::Hash(id))
     }
 
-    pub fn configure(&self, hash: &str, down: u64, up: u64, sequential: bool) {
+    pub fn configure(&self, hash: &str, down: u64, up: u64, sequential: bool) -> bool {
         let nz = |v: u64| NonZeroU32::new(v.min(u32::MAX as u64) as u32);
         if let Some(live) = self.handle(hash).and_then(|h| h.live()) {
             live.configure_transfer(nz(down), nz(up), sequential);
+            true
+        } else {
+            false
         }
     }
 

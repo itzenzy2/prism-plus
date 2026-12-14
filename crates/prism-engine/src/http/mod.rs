@@ -226,6 +226,26 @@ impl HttpCtx {
     }
 }
 
+/// Combines any `"cookie"` entries in custom `headers` with an explicit `cookies` string.
+pub(crate) fn merged_cookies(
+    headers: &[(String, String)],
+    cookies: Option<&str>,
+) -> Option<String> {
+    let mut parts: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| v.trim().trim_matches(';').trim())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if let Some(c) = cookies
+        .map(|s| s.trim().trim_matches(';').trim())
+        .filter(|c| !c.is_empty())
+    {
+        parts.push(c);
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 /// Builds the static request headers (custom headers, cookies, referer, identity encoding).
 pub(crate) fn base_headers(
     custom: &[(String, String)],
@@ -248,6 +268,7 @@ pub(crate) fn base_headers(
                 | "content-length"
                 | "connection"
                 | "transfer-encoding"
+                | "cookie"
         ) {
             continue;
         }

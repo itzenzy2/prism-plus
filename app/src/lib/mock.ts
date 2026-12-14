@@ -640,6 +640,8 @@ function runDemoJob(j: MediaJob, estimate: number) {
 const CONVERT_RATIO: Record<string, number> = { mp3: 0.04, m4a: 0.035, wav: 0.3, flac: 0.15, ogg: 0.03, jpg: 0.6, png: 3, webp: 0.35, mp4: 0.8, webm: 0.6, gif: 1.5 };
 
 let statsCleared = false;
+let mockWhenDone: "none" | "sleep" | "shutdown" = "none";
+const mockTorrentOpts: Record<string, { options: { uploadBps: number; seedPercent: number; sequential: boolean }; selected: number[] | null }> = {};
 
 function demoStatistics() {
   if (statsCleared) return { days: [], hosts: [], categories: [], total: { key: "", files: 0, bytes: 0 } };
@@ -1158,6 +1160,50 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
   },
   start_queue: ({ id }) => setQueue(id as string, true),
   stop_queue: ({ id }) => setQueue(id as string, false),
+  when_done: ({ change }) => {
+    const c = change as { type: "none" | "sleep" | "shutdown" } | null | undefined;
+    if (c?.type) {
+      mockWhenDone = c.type;
+      emit({ type: "whenDoneChanged", payload: { type: mockWhenDone } });
+    }
+    return { type: mockWhenDone };
+  },
+  torrent_options: ({ id, change }) => {
+    const key = String(id);
+    if (Array.isArray(change)) {
+      const [options, selected] = change as [{ uploadBps: number; seedPercent: number; sequential: boolean }, number[]];
+      mockTorrentOpts[key] = { options, selected };
+      return undefined;
+    }
+    const cur = mockTorrentOpts[key];
+    const files: [string, number][] = [
+      ["debian-13.1.0-amd64-DVD-1.iso", 3.9 * GB],
+      ["debian-13.1.0-amd64-DVD-2.iso", 4.4 * GB],
+    ];
+    return {
+      options: cur?.options ?? { uploadBps: 0, seedPercent: 0, sequential: false },
+      meta: {
+        infoHash: "7a3c1f9e0b2d4c6e8f00112233445566778899aa",
+        name: items[key]?.fileName ?? "debian-13.1.0-amd64-DVD",
+        totalSize: files.reduce((s, f) => s + f[1], 0),
+        files: files.map(([path, size], index) => ({ index, path, size })),
+      },
+      selected: cur?.selected ?? null,
+    };
+  },
+  wait_for_address: () => undefined,
+  refresh_address: async ({ id, url }) => {
+    const it = items[String(id)];
+    if (!it) throw new Error("unknown item");
+    if (typeof url === "string" && url.trim()) {
+      it.url = url.trim();
+      it.status = "downloading";
+      it.error = null;
+      emit({ type: "itemUpdated", payload: { ...it } });
+      return true;
+    }
+    return false;
+  },
 };
 
 function setQueue(id: string, running: boolean) {

@@ -4,12 +4,12 @@ use crate::windows;
 use prism_core::events::{BatchInfo, CaptureInfo, CaptureSource, VideoCapture};
 use prism_core::grabber::GrabberConfig;
 use prism_core::manager::{
-    BatchDecision, Bootstrap, CaptureDecision, Core, ItemDetails, ItemPatch, NewItem, StartMode,
+    BatchDecision, CaptureDecision, Core, ItemDetails, ItemPatch, NewItem, StartMode,
     VideoDecision,
 };
 use prism_core::model::*;
 use prism_core::settings::Settings;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_opener::OpenerExt;
@@ -20,9 +20,25 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+static SESSION_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bootstrap {
+    #[serde(flatten)]
+    pub core: prism_core::manager::Bootstrap,
+    pub session_id: String,
+}
+
 #[tauri::command]
 pub async fn bootstrap(core: State<'_, Core>) -> CmdResult<Bootstrap> {
-    Ok(core.bootstrap())
+    let session_id = SESSION_ID
+        .get_or_init(|| uuid::Uuid::new_v4().to_string())
+        .clone();
+    Ok(Bootstrap {
+        core: core.bootstrap(),
+        session_id,
+    })
 }
 
 #[tauri::command]

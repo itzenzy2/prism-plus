@@ -45,7 +45,7 @@ pub(crate) struct ClientSpec {
 #[derive(Default)]
 pub(crate) struct SessionCookies {
     jar: reqwest::cookie::Jar,
-    origin: Option<url::Origin>,
+    origin: std::sync::RwLock<Option<url::Origin>>,
     captured: std::sync::Mutex<Vec<(String, String)>>,
 }
 
@@ -55,14 +55,56 @@ impl SessionCookies {
             .unwrap_or_default()
             .split(';')
             .filter_map(|s| s.trim().split_once('='))
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            .filter(|(k, _)| !k.is_empty())
             .collect();
         Self {
-            origin: Some(url.origin()),
+            origin: std::sync::RwLock::new(Some(url.origin())),
             captured: std::sync::Mutex::new(captured),
             ..Default::default()
         }
     }
+
+    pub(crate) fn set_origin(&self, origin: url::Origin) {
+        let mut guard = self.origin.write().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref() != Some(&origin) {
+            self.captured
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            *guard = Some(origin);
+        }
+    }
+}
+
+fn deleted_cookie_name(raw: &str) -> Option<&str> {
+    let mut parts = raw.split(';');
+    let (name, value) = parts.next()?.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if value.trim().is_empty() {
+        return Some(name);
+    }
+    for attr in parts {
+        let Some((k, v)) = attr.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("max-age") && v.parse::<i64>().is_ok_and(|secs| secs <= 0) {
+            return Some(name);
+        }
+        if k.eq_ignore_ascii_case("expires")
+            && (v.contains("1970")
+                || chrono::DateTime::parse_from_rfc2822(v)
+                    .is_ok_and(|dt| dt <= chrono::Utc::now()))
+        {
+            return Some(name);
+        }
+    }
+    None
 }
 
 impl reqwest::cookie::CookieStore for SessionCookies {
@@ -71,38 +113,61 @@ impl reqwest::cookie::CookieStore for SessionCookies {
         headers: &mut dyn Iterator<Item = &reqwest::header::HeaderValue>,
         url: &url::Url,
     ) {
-        let same = self.origin.as_ref() == Some(&url.origin());
-        self.jar.set_cookies(
-            &mut headers.inspect(|h| {
-                if same
-                    && let Ok(raw) = h.to_str()
-                    && let Some((name, _)) = raw.split_once('=')
-                {
-                    self.captured
-                        .lock()
-                        .unwrap()
-                        .retain(|(k, _)| k != name.trim());
-                }
-            }),
-            url,
-        );
+        let collected: Vec<&reqwest::header::HeaderValue> = headers.collect();
+        if collected.is_empty() {
+            return;
+        }
+        self.jar.set_cookies(&mut collected.iter().copied(), url);
+        let same = self
+            .origin
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            == Some(&url.origin());
+        if same {
+            let deleted: Vec<&str> = collected
+                .iter()
+                .filter_map(|h| h.to_str().ok())
+                .filter_map(deleted_cookie_name)
+                .collect();
+            if !deleted.is_empty() {
+                self.captured
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(k, _)| !deleted.contains(&k.as_str()));
+            }
+        }
     }
 
     fn cookies(&self, url: &url::Url) -> Option<reqwest::header::HeaderValue> {
         let learned = self.jar.cookies(url);
-        if self.origin.as_ref() != Some(&url.origin()) {
+        let same = self
+            .origin
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            == Some(&url.origin());
+        if !same {
             return learned;
         }
+        let learned_raw = learned.as_ref().and_then(|h| h.to_str().ok());
+        let learned_names: Vec<&str> = learned_raw
+            .map(|raw| {
+                raw.split(';')
+                    .filter_map(|p| p.trim().split_once('=').map(|(k, _)| k.trim()))
+                    .filter(|k| !k.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut parts: Vec<_> = self
             .captured
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
+            .filter(|(k, _)| !learned_names.contains(&k.as_str()))
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
-        if let Some(h) = learned
-            && let Ok(raw) = h.to_str()
-        {
+        if let Some(raw) = learned_raw {
             parts.push(raw.to_owned());
         }
         if parts.is_empty() {
@@ -171,13 +236,11 @@ pub(crate) fn build_client(spec: &ClientSpec) -> Result<reqwest::Client, EngineE
                     .last()
                     .and_then(|u| u.host_str())
                     .unwrap_or("-");
-                job.emit(crate::DownloadEvent::HttpLog {
-                    line: format!(
-                        "{} {from} -> {}",
-                        attempt.status().as_u16(),
-                        attempt.url().host_str().unwrap_or("-")
-                    ),
-                });
+                job.push_http_log(format!(
+                    "{} {from} -> {}",
+                    attempt.status().as_u16(),
+                    attempt.url().host_str().unwrap_or("-")
+                ));
             }
             Policy::limited(MAX_REDIRECTS).redirect(attempt)
         }))
@@ -253,6 +316,50 @@ mod tests {
             jar.cookies(&url::Url::parse("https://other.example.org/").unwrap())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn rejected_cookie_and_cross_subdomain_shadowing() {
+        use reqwest::cookie::CookieStore;
+        let u = url::Url::parse("https://sub.example.org/file").unwrap();
+        let jar = SessionCookies::new(&u, Some(" sid = old ; kept = yes "));
+
+        // A rejected cross-origin Set-Cookie (Domain=other.com) does not wipe captured.
+        let rejected = reqwest::header::HeaderValue::from_static("sid=evil; Domain=other.com");
+        jar.set_cookies(&mut std::iter::once(&rejected), &u);
+        assert_eq!(jar.cookies(&u).unwrap(), "sid=old; kept=yes");
+
+        // A path-scoped Set-Cookie for /admin does not wipe captured on /file.
+        let other_path = reqwest::header::HeaderValue::from_static("sid=admin; Path=/admin");
+        jar.set_cookies(&mut std::iter::once(&other_path), &u);
+        assert_eq!(jar.cookies(&u).unwrap(), "sid=old; kept=yes");
+
+        // A cross-subdomain Domain= cookie shadows captured without duplicates.
+        let sub = reqwest::header::HeaderValue::from_static(
+            "sid=new; Domain=example.org; Path=/; Secure",
+        );
+        jar.set_cookies(&mut std::iter::once(&sub), &u);
+        assert_eq!(jar.cookies(&u).unwrap(), "kept=yes; sid=new");
+
+        // Explicit deletion (Max-Age=0) removes from captured.
+        let del = reqwest::header::HeaderValue::from_static("kept=; Max-Age=0; Path=/");
+        jar.set_cookies(&mut std::iter::once(&del), &u);
+        assert_eq!(jar.cookies(&u).unwrap(), "sid=new");
+    }
+
+    #[test]
+    fn header_cookies_are_ingested_into_session_cookies() {
+        use reqwest::cookie::CookieStore;
+        let u = url::Url::parse("https://example.org/dl").unwrap();
+        let headers = vec![
+            ("Cookie".to_string(), "a=1; b=2".to_string()),
+            ("X-Custom".to_string(), "ok".to_string()),
+        ];
+        let base = crate::http::base_headers(&headers, None, None).unwrap();
+        assert!(!base.contains_key(reqwest::header::COOKIE));
+        let merged = crate::http::merged_cookies(&headers, Some("c=3"));
+        let jar = SessionCookies::new(&u, merged.as_deref());
+        assert_eq!(jar.cookies(&u).unwrap(), "a=1; b=2; c=3");
     }
 
     #[test]

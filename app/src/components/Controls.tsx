@@ -2,7 +2,7 @@
 
 import { type ReactNode, useEffect, useId, useState } from "react";
 import { Icon, type IconName } from "../design/icons";
-import { formatBytes, parseRate } from "../lib/format";
+import { formatBytes, parseRateStrict } from "../lib/format";
 import { t } from "../lib/i18n";
 import { openMenuAt } from "./MenuHost";
 
@@ -267,7 +267,17 @@ export function RateField({ value, onCommit, label, width = 130 }: { value: numb
   const [local, setLocal] = useState(show(value));
   useEffect(() => setLocal(show(value)), [value]);
   const commit = () => {
-    const bps = local.trim() ? parseRate(local) : 0;
+    const trimmed = local.trim();
+    if (!trimmed) {
+      setLocal("");
+      if (value !== 0) onCommit(0);
+      return;
+    }
+    const bps = parseRateStrict(trimmed);
+    if (bps === null) {
+      setLocal(show(value));
+      return;
+    }
     setLocal(show(bps));
     if (bps !== value) onCommit(bps);
   };

@@ -3,7 +3,7 @@ import { RefreshUrlDialog } from "../views/dialogs/Dialogs";
 import { Modal } from "../components/Modal";
 import { openUrl } from "../lib/links";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { RateField, Switch } from "../components/Controls";
+import { RateField, Switch, Field, TextField } from "../components/Controls";
 import { IconButton } from "../components/IconButton";
 import { useItemDetails } from "../components/useItemDetails";
 import { ConnectionLanes, FileMap, FileTile, PeerLanes, PieceMap, ProgressBar, SpeedChart } from "../components/Visuals";
@@ -26,6 +26,9 @@ export default function DetailsWindow({ id, simple }: { id: string; simple?: boo
   const details = useItemDetails(id, 500);
   const [popup, setPopup] = useState<"refresh" | "auth" | "log" | "torrent" | null>(null);
   const closePopup = useCallback(() => setPopup(null), []);
+  const [authUser, setAuthUser] = useState("");
+  const [authPass, setAuthPass] = useState("");
+  const [retrying, setRetrying] = useState(false);
   const [pinned, setPinned] = useState(false);
   const [limitDraft, setLimitDraft] = useState<number | null>(null);
   // Like Windows Explorer's copy dialog: "Fewer details" keeps the progress and hides the
@@ -67,9 +70,15 @@ export default function DetailsWindow({ id, simple }: { id: string; simple?: boo
   const avg = history.length ? history.reduce((a, b) => a + b, 0) / history.length : 0;
 
   const retry = async (patch: Parameters<typeof api.updateItem>[1]) => {
-    if (await attempt(api.updateItem(id, patch))) {
-      closePopup();
-      await attempt(api.startItems([id]));
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      if (await attempt(api.updateItem(id, patch))) {
+        closePopup();
+        await attempt(api.startItems([id]));
+      }
+    } finally {
+      setRetrying(false);
     }
   };
   const setLimit = (bps: number) => {
@@ -99,22 +108,30 @@ export default function DetailsWindow({ id, simple }: { id: string; simple?: boo
     >
       {popup === "torrent" && <TorrentOptionsDialog id={id} onClose={closePopup} />}
       <RefreshUrlDialog id={popup === "refresh" ? id : null} onClose={closePopup} />
-      <Modal open={popup === "log"} onClose={closePopup} width={560} title="HTTP activity"
-        footer={<><button className="btn" onClick={() => void copyText((details?.httpLog ?? []).join("\n"))}>Copy log</button>
-          <button className="btn btn--primary" onClick={closePopup}>Close</button></>}>
+      <Modal open={popup === "log"} onClose={closePopup} width={560} title={t("HTTP activity")}
+        footer={<><span className="spacer" /><button type="button" className="btn" disabled={!details?.httpLog?.length} onClick={() => void copyText([...(details?.httpLog ?? [])].reverse().join("\n"))}>{t("Copy log")}</button>
+          <button type="button" className="btn btn--primary" onClick={closePopup}>{t("Close")}</button></>}>
         <pre className="t-mono selectable" style={{whiteSpace:"pre-wrap", overflowWrap:"anywhere", maxHeight:"45vh", overflow:"auto"}}>
-          {details?.httpLog?.length ? [...details.httpLog].reverse().join("\n") : "No HTTP responses recorded in this session."}
+          {details?.httpLog?.length ? [...details.httpLog].reverse().join("\n") : t("No HTTP responses recorded in this session.")}
         </pre>
       </Modal>
-      <Modal open={popup === "auth"} onClose={closePopup} width={400} title="Sign in to download"
-        footer={<button className="btn btn--primary" type="submit" form="download-login">Retry</button>}>
+      <Modal open={popup === "auth"} onClose={closePopup} width={400} title={t("Sign in to download")}
+        footer={<>
+          <span className="spacer" />
+          <button type="button" className="btn btn--ghost" disabled={retrying} onClick={closePopup}>{t("Cancel")}</button>
+          <button className="btn btn--primary" type="submit" form="download-login" disabled={retrying || !authUser.trim()}>{t("Retry")}</button>
+        </>}>
         {popup === "auth" && <form id="download-login" style={{display:"grid",gap:10}} onSubmit={e => {
           e.preventDefault();
-          const data = new FormData(e.currentTarget);
-          void retry({ username: String(data.get("user")), password: String(data.get("password")) });
+          if (!authUser.trim() || retrying) return;
+          void retry({ username: authUser, password: authPass });
         }}>
-          <input className="input" name="user" placeholder="Username" aria-label="Username" required />
-          <input className="input" name="password" type="password" placeholder="Password" aria-label="Password" />
+          <Field label={t("User name")}>
+            <TextField value={authUser} onChange={setAuthUser} label={t("User name")} icon="user" autoFocus />
+          </Field>
+          <Field label={t("Password")}>
+            <TextField value={authPass} onChange={setAuthPass} label={t("Password")} type="password" icon="key" />
+          </Field>
         </form>}
       </Modal>
       <div className="hero">
@@ -180,7 +197,7 @@ export default function DetailsWindow({ id, simple }: { id: string; simple?: boo
             )}
           </div>
         </div>
-        {isTorrent && progress?.detail?.startsWith("Seeding ") && <div className="tnum">{progress.detail}</div>}
+        {isTorrent && progress?.detail?.startsWith("Seeding ") && <div className="t-small text-secondary tnum">{progress.detail}</div>}
         <ProgressBar value={p.fraction} state={sv.bar} size="thick" label={t("Progress")} />
         {!fewer && (
           <div className="map">
@@ -194,12 +211,12 @@ export default function DetailsWindow({ id, simple }: { id: string; simple?: boo
             <Icon name="status-error" size={16} />
             <div className="grow"><span>{item.error}</span>
               {item.kind === "http" && <div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:8}}>
-                {/401|password|credentials|authenticat|sign in/i.test(item.error) &&
-                  <button className="btn btn--sm" onClick={() => setPopup("auth")}>Enter credentials</button>}
-                <button className="btn btn--sm" onClick={() => setPopup("refresh")}>Refresh address</button>
-                {item.referer?.match(/^https?:/i) && <button className="btn btn--sm" onClick={() => void attempt(openUrl(item.referer!))}>Open page</button>}
-                <button className="btn btn--sm" onClick={() => void retry({ connections: 1 })}>Retry with 1 connection</button>
-                <button className="btn btn--sm" onClick={() => void retry({ autoHttp: true })}>Retry with HTTP/2 auto</button>
+                {!/\b407\b|proxy/i.test(item.error) && /401|password|credentials|authenticat|sign in/i.test(item.error) &&
+                  <button type="button" className="btn btn--sm" onClick={() => { setAuthUser(""); setAuthPass(""); setPopup("auth"); }}>{t("Enter credentials")}</button>}
+                <button type="button" className="btn btn--sm" onClick={() => setPopup("refresh")}>{t("Refresh address")}</button>
+                {item.referer?.match(/^https?:/i) && <button type="button" className="btn btn--sm" onClick={() => void attempt(openUrl(item.referer!))}>{t("Open page")}</button>}
+                <button type="button" className="btn btn--sm" disabled={retrying} onClick={() => void retry({ connections: 1 })}>{t("Retry with 1 connection")}</button>
+                <button type="button" className="btn btn--sm" disabled={retrying} onClick={() => void retry({ autoHttp: true })}>{t("Retry with HTTP/2 auto")}</button>
               </div>}
             </div>
           </div>
@@ -210,8 +227,8 @@ export default function DetailsWindow({ id, simple }: { id: string; simple?: boo
         <div className={`panel${simple ? " panel--single" : ""}`}>
           <div className="panel__conn">
             <div className="ph">{isTorrent ? t("Peers") : t("Connections")}
-              {isTorrent && status !== "completed" && <button className="btn btn--ghost btn--sm" onClick={() => setPopup("torrent")}>Files and limits</button>}
-              {item.kind === "http" && <button className="btn btn--ghost btn--sm" onClick={() => setPopup("log")}>HTTP log</button>}
+              {isTorrent && status !== "completed" && <button type="button" className="btn btn--ghost btn--sm" onClick={() => setPopup("torrent")}>{t("Files and limits")}</button>}
+              {item.kind === "http" && <button type="button" className="btn btn--ghost btn--sm" onClick={() => setPopup("log")}>{t("HTTP log")}</button>}
             </div>
             {status === "completed" ? (
               <p className="lanes__empty">{t("Download complete.")}</p>

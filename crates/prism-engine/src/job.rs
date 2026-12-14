@@ -1,5 +1,6 @@
 //! State shared between a running job and its [`DownloadHandle`]s.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -79,6 +80,7 @@ pub(crate) struct JobShared {
     source: Mutex<Option<ProgressSource>>,
     final_state: Mutex<Option<ResumeState>>,
     result: watch::Sender<Option<Result<Completed, EngineError>>>,
+    http_log: Mutex<VecDeque<String>>,
 }
 
 impl JobShared {
@@ -121,6 +123,7 @@ impl JobShared {
             source: Mutex::new(None),
             final_state: Mutex::new(None),
             result,
+            http_log: Mutex::new(VecDeque::new()),
         });
         (job, cmd_rx)
     }
@@ -131,6 +134,26 @@ impl JobShared {
 
     pub(crate) fn emit(&self, ev: DownloadEvent) {
         let _ = self.events.send(ev);
+    }
+
+    pub(crate) fn push_http_log(&self, line: String) {
+        let mut log = self.http_log.lock().unwrap_or_else(|e| e.into_inner());
+        if log.len() >= 100 {
+            log.pop_front();
+        }
+        log.push_back(format!(
+            "{} {line}",
+            chrono::Local::now().format("%H:%M:%S")
+        ));
+    }
+
+    pub fn http_log(&self) -> Vec<String> {
+        self.http_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn set_state(&self, state: DownloadState) {
@@ -412,6 +435,11 @@ impl DownloadHandle {
     /// Current progress.
     pub fn snapshot(&self) -> ProgressSnapshot {
         self.shared.snapshot()
+    }
+
+    /// Sanitized HTTP transfer log (bounded to the most recent 100 entries).
+    pub fn http_log(&self) -> Vec<String> {
+        self.shared.http_log()
     }
 
     /// Lifecycle state.

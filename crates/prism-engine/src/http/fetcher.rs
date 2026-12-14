@@ -105,6 +105,26 @@ pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
     s
 }
 
+fn send_error_kind(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "timeout"
+    } else if e.is_redirect() {
+        "redirect"
+    } else if e.is_connect() {
+        "connect"
+    } else if e.is_builder() {
+        "builder"
+    } else if e.is_request() {
+        "request"
+    } else if e.is_body() {
+        "body"
+    } else if e.is_decode() {
+        "decode"
+    } else {
+        "network"
+    }
+}
+
 fn map_send_error(e: reqwest::Error) -> FetchError {
     if e.is_timeout() {
         FetchError::transient(EngineError::Timeout)
@@ -233,6 +253,55 @@ impl HttpFetcher {
         }
     }
 
+    fn log_response(
+        &self,
+        method: &str,
+        resp: &reqwest::Response,
+        range: Option<(u64, Option<u64>)>,
+    ) {
+        let Some(job) = self.ctx.spec.job.upgrade() else {
+            return;
+        };
+        let mut line = format!(
+            "{method} {} {:?} {}",
+            resp.url().host_str().unwrap_or("-"),
+            resp.version(),
+            resp.status().as_u16()
+        );
+        if let Some((start, _)) = range {
+            line.push_str(&format!(" from {start}"));
+        }
+        for key in [
+            "content-range",
+            "content-length",
+            "accept-ranges",
+            "retry-after",
+            "content-type",
+        ] {
+            if let Some(value) = resp.headers().get(key).and_then(|v| v.to_str().ok()) {
+                line.push_str(&format!(
+                    "  {key}: {}",
+                    value
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(80)
+                        .collect::<String>()
+                ));
+            }
+        }
+        job.push_http_log(line);
+    }
+
+    fn log_send_error(&self, method: &str, url: &Url, e: &reqwest::Error) {
+        if let Some(job) = self.ctx.spec.job.upgrade() {
+            let host = url.host_str().unwrap_or("-");
+            let kind = send_error_kind(e);
+            job.push_http_log(format!("{method} {host} -> error: {kind}"));
+        }
+    }
+
     async fn send_raw(
         &mut self,
         url: &Url,
@@ -252,50 +321,27 @@ impl HttpFetcher {
         let mut rounds = 0;
         loop {
             let resp = if own_site && self.ctx.auth.uses_ntlm() && !self.ntlm_ready {
-                self.ntlm_handshake(&client, url, range, if_range).await?
+                self.ntlm_handshake(&client, method, url, range, if_range)
+                    .await?
             } else {
                 let auth = if own_site {
                     self.ctx.auth.authorization(method, url)
                 } else {
                     None
                 };
-                self.request(&client, url, range, if_range, auth)
+                match self
+                    .request(&client, url, range, if_range, auth)
                     .send()
                     .await
-                    .map_err(map_send_error)?
-            };
-            if let Some(job) = self.ctx.spec.job.upgrade() {
-                let mut line = format!(
-                    "{method} {} {:?} {}",
-                    resp.url().host_str().unwrap_or("-"),
-                    resp.version(),
-                    resp.status().as_u16()
-                );
-                if let Some((start, _)) = range {
-                    line.push_str(&format!(" from {start}"));
-                }
-                for key in [
-                    "content-range",
-                    "content-length",
-                    "accept-ranges",
-                    "retry-after",
-                    "content-type",
-                ] {
-                    if let Some(value) = resp.headers().get(key).and_then(|v| v.to_str().ok()) {
-                        line.push_str(&format!(
-                            "  {key}: {}",
-                            value
-                                .split(';')
-                                .next()
-                                .unwrap_or("")
-                                .chars()
-                                .take(80)
-                                .collect::<String>()
-                        ));
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.log_send_error(method, url, &e);
+                        return Err(map_send_error(e));
                     }
                 }
-                job.emit(crate::DownloadEvent::HttpLog { line });
-            }
+            };
+            self.log_response(method, &resp, range);
             if own_site
                 && resp.status() == StatusCode::UNAUTHORIZED
                 && rounds < 2
@@ -327,6 +373,7 @@ impl HttpFetcher {
     async fn ntlm_handshake(
         &self,
         client: &reqwest::Client,
+        method: &str,
         url: &Url,
         range: Option<(u64, Option<u64>)>,
         if_range: Option<&str>,
@@ -336,14 +383,21 @@ impl HttpFetcher {
             .auth
             .ntlm_negotiate()
             .ok_or_else(|| FetchError::fatal(EngineError::AuthRequired))?;
-        let r1 = self
+        let r1 = match self
             .request(client, url, range, if_range, Some(negotiate))
             .send()
             .await
-            .map_err(map_send_error)?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.log_send_error(method, url, &e);
+                return Err(map_send_error(e));
+            }
+        };
         if r1.status() != StatusCode::UNAUTHORIZED {
             return Ok(r1);
         }
+        self.log_response(method, &r1, range);
         let challenge = r1
             .headers()
             .get_all(header::WWW_AUTHENTICATE)
@@ -359,10 +413,17 @@ impl HttpFetcher {
             .auth
             .ntlm_authenticate(&challenge)
             .ok_or_else(|| FetchError::fatal(EngineError::AuthRequired))?;
-        self.request(client, url, range, if_range, Some(authenticate))
+        match self
+            .request(client, url, range, if_range, Some(authenticate))
             .send()
             .await
-            .map_err(map_send_error)
+        {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                self.log_send_error(method, url, &e);
+                Err(map_send_error(e))
+            }
+        }
     }
 
     /// First request of a fresh download: `GET Range: bytes=0-<first_chunk-1>`, `bytes=0-` for

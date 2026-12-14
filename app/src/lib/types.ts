@@ -466,6 +466,7 @@ export interface Statistics {
 
 export interface Bootstrap {
   version: string;
+  sessionId?: string;
   items: DownloadItem[];
   categories: Category[];
   queues: Queue[];
@@ -492,6 +493,7 @@ export type CoreEvent =
   | { type: "failed"; payload: DownloadItem }
   | { type: "queueFinished"; payload: { queue_id: string; name: string } }
   | { type: "postActionPending"; payload: { action: PostAction; seconds: number } }
+  | { type: "whenDoneChanged"; payload: PostAction }
   | { type: "playSound"; payload: { kind: string } }
   | { type: "notify"; payload: { title: string; body: string } }
   | { type: "clipboardUrls"; payload: string[] }

@@ -34,7 +34,7 @@ export function statusView(item: DownloadItem, progress?: Progress | null): Stat
   const status = progress?.status ?? item.status;
   const base = STATUS[status] ?? STATUS.idle;
   if (item.kind === "torrent" && progress?.detail?.startsWith("Seeding ")) {
-    return { ...base, label: "Seeding", detail: progress.detail };
+    return { ...base, label: t("Seeding"), detail: progress.detail };
   }
   const label = t(base.label);
   let detail = label;

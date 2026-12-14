@@ -2006,3 +2006,83 @@ async fn refresh_checks_identity_and_uses_the_new_browser_session() {
     );
     core.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browser_refresh_runs_before_try_link_without_double_probing() {
+    let server = TestServer::start(ServerConfig::default()).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let core = core_in(tmp.path()).await;
+    let size = 4u64 << 20;
+    let old = server.url(&format!(
+        "/file/once.bin?size={size}&seed=31&throttle=524288"
+    ));
+    let id = core
+        .add_items(
+            vec![NewItem {
+                url: old,
+                file_name: Some("once.bin".into()),
+                ..Default::default()
+            }],
+            StartMode::Now,
+        )
+        .unwrap()[0]
+        .id
+        .clone();
+    wait_downloaded(&core, &id, 128 * 1024).await;
+    core.pause_items(std::slice::from_ref(&id));
+    wait_paused(&core, &id).await;
+
+    core.wait_for_address(&id, true).unwrap();
+    server.reset_stats();
+
+    // Even with a past deadline, `offer_refresh` must accept before `try_link` or `late` runs,
+    // and without issuing any HTTP probe to the server (preserving one-time signed URLs).
+    let wrong = server.url(&format!("/file/once.bin?size={size}&seed=99"));
+    let first_reply = core
+        .handle(serde_json::json!({
+            "id": "m1",
+            "type": "download",
+            "url": wrong,
+            "filename": "once.bin",
+            "method": "GET",
+            "deadline": 1,
+            "source": "capture",
+        }))
+        .await;
+    assert_eq!(first_reply["ok"], true, "{first_reply}");
+    assert_eq!(first_reply["accepted"], true, "{first_reply}");
+    assert!(
+        server.stats().requests.is_empty(),
+        "offer_refresh should accept before try_link probes: {:?}",
+        server.stats().requests
+    );
+
+    // Validation mismatch clears only the candidate, leaving browser refresh armed.
+    let err = core.refresh_address(&id, None).await.unwrap_err();
+    assert!(err.to_string().contains("ETag"), "{err}");
+
+    server.reset_stats();
+    let fresh = server.url(&format!("/file/once.bin?size={size}&seed=31&token=one-shot"));
+    let second_reply = core
+        .handle(serde_json::json!({
+            "id": "m2",
+            "type": "download",
+            "url": fresh,
+            "filename": "once.bin",
+            "method": "GET",
+            "cookies": "auth=fresh",
+            "source": "capture",
+        }))
+        .await;
+    assert_eq!(second_reply["accepted"], true, "{second_reply}");
+    assert!(
+        server.stats().requests.is_empty(),
+        "second offer_refresh should also avoid try_link probe"
+    );
+
+    let mut rx = core.subscribe();
+    assert!(core.refresh_address(&id, None).await.unwrap());
+    let path = wait_completed(&mut rx, &id).await;
+    assert_eq!(sha256_file(&path), expected_sha256(31, size));
+    core.shutdown().await;
+}

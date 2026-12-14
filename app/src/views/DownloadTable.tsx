@@ -47,7 +47,7 @@ export function DownloadTable() {
   const rowH = ROW[density];
 
   const virt = useVirtualizer({
-    initialOffset: () => Number(listValue("scroll")) || 0,
+    initialOffset: () => Math.max(0, Number(listValue("scroll")) || 0),
     count: ids.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => rowH,
@@ -55,6 +55,39 @@ export function DownloadTable() {
     getItemKey: (i) => ids[i],
   });
   useLayoutEffect(() => virt.measure(), [rowH, virt]);
+
+  const view = useApp((s) => s.view);
+  const search = useApp((s) => s.search);
+  const sort = useApp((s) => s.sort);
+  const filter = useUi((s) => s.filter);
+  const scrollTimer = useRef<number | undefined>(undefined);
+  const pendingScroll = useRef<string | null>(null);
+  useEffect(
+    () => () => {
+      if (scrollTimer.current !== undefined) {
+        window.clearTimeout(scrollTimer.current);
+        scrollTimer.current = undefined;
+      }
+      if (pendingScroll.current !== null) {
+        saveListValue("scroll", pendingScroll.current);
+        pendingScroll.current = null;
+      }
+    },
+    [],
+  );
+  const prevQuery = useRef({ view, filter, search, sort });
+  useEffect(() => {
+    const prev = prevQuery.current;
+    if (prev.view === view && prev.filter === filter && prev.search === search && prev.sort === sort) return;
+    prevQuery.current = { view, filter, search, sort };
+    if (scrollTimer.current !== undefined) {
+      window.clearTimeout(scrollTimer.current);
+      scrollTimer.current = undefined;
+    }
+    pendingScroll.current = null;
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    saveListValue("scroll", "0");
+  }, [view, filter, search, sort]);
 
   // Rows added after the first render play a short entrance animation (only those).
   const known = useRef<Set<string> | null>(null);
@@ -168,7 +201,17 @@ export function DownloadTable() {
     <section className="table" style={{ ["--grid" as string]: template, ["--row-min" as string]: `${minWidth}px`, ["--row-h" as string]: `${rowH}px` }}>
       <div
         ref={scrollRef}
-        onScroll={e => saveListValue("scroll", String(e.currentTarget.scrollTop))}
+        onScroll={(e) => {
+          pendingScroll.current = String(e.currentTarget.scrollTop);
+          if (scrollTimer.current !== undefined) window.clearTimeout(scrollTimer.current);
+          scrollTimer.current = window.setTimeout(() => {
+            scrollTimer.current = undefined;
+            if (pendingScroll.current !== null) {
+              saveListValue("scroll", pendingScroll.current);
+              pendingScroll.current = null;
+            }
+          }, 150);
+        }}
         className="table__body"
         role="grid"
         aria-label={t("Downloads")}

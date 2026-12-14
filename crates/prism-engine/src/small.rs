@@ -5,9 +5,9 @@ use url::Url;
 
 use crate::config::EngineConfig;
 use crate::error::EngineError;
-use crate::http::base_headers;
-use crate::http::client::{ClientSpec, base_tls_config, build_client};
+use crate::http::client::{ClientSpec, SessionCookies, base_tls_config, build_client};
 use crate::http::fetcher::error_chain;
+use crate::http::{base_headers, merged_cookies};
 use crate::request::DownloadRequest;
 
 /// A small file read into memory.
@@ -87,9 +87,9 @@ pub async fn fetch_small(
         tls: base_tls_config().map_err(|e| EngineError::Network {
             message: format!("TLS setup failed: {e}"),
         })?,
-        cookies: std::sync::Arc::new(crate::http::client::SessionCookies::new(
+        cookies: std::sync::Arc::new(SessionCookies::new(
             &req.url,
-            req.cookies.as_deref(),
+            merged_cookies(&req.headers, req.cookies.as_deref()).as_deref(),
         )),
         job: Default::default(),
         pool_max_idle: 1,

@@ -1565,6 +1565,9 @@ impl Core {
                     });
                     return serde_json::json!({"ok": true, "accepted": true});
                 }
+                if is_get(&n) && !is_torrent_link(&n.url) && self.offer_refresh(&n) {
+                    return serde_json::json!({"ok": true, "accepted": true});
+                }
                 // Sites behind a bot check (Cloudflare's "Just a moment...", e.g. softpedia.com)
                 // answer Prism with a page only the browser gets past. Try the link first, briefly
                 // so the browser's download isn't held up, and leave such downloads to the browser.
@@ -1589,9 +1592,6 @@ impl Core {
                 {
                     tracing::info!("the browser stopped waiting; the download is left to it");
                     return serde_json::json!({"ok": true, "accepted": false, "reason": "late"});
-                }
-                if is_get(&n) && !is_torrent_link(&n.url) && self.offer_refresh(&n) {
-                    return serde_json::json!({"ok":true,"accepted":true});
                 }
                 // A link to a .torrent file: "Add torrent" opens (with the dialog off, the torrent
                 // goes straight into the list) instead of downloading the .torrent file (#20).

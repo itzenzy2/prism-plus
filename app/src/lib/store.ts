@@ -1,4 +1,4 @@
-import { initialView, listValue, saveListValue } from "./listSession";
+import { initialView, initListSession, listValue, saveListValue } from "./listSession";
 // Application state (zustand). Items and live progress are kept in separate maps so
 // the 4 Hz progress stream only re-renders the rows that changed.
 
@@ -6,6 +6,7 @@ import { create } from "zustand";
 import { api, onCoreEvent } from "./api";
 import { parseHex, setCustomAccent } from "./color";
 import { customSoundFile, NATIVE_SOUNDS, soundFile } from "./sounds";
+import { useUi } from "./ui";
 import { applyZoom, uiZoom } from "./zoom";
 import type {
   Bootstrap,
@@ -46,6 +47,7 @@ export interface AppState {
   search: string;
   sort: { key: SortKey; dir: 1 | -1 };
   postAction: { action: string; deadline: number } | null;
+  whenDone: "none" | "sleep" | "shutdown";
   /** Finished downloads whose file is gone from its folder (#225), checked by `refreshMissing`. */
   missing: Record<string, true>;
 
@@ -82,6 +84,7 @@ export const useApp = create<AppState>((set, get) => ({
   search: listValue("search"),
   sort: { key: "added", dir: -1 },
   postAction: null,
+  whenDone: "none",
   missing: {},
 
   refreshMissing: async () => {
@@ -96,6 +99,10 @@ export const useApp = create<AppState>((set, get) => ({
     if (get().ready) return;
     const [boot, native]: [Bootstrap, boolean] = await Promise.all([api.bootstrap(), api.nativeMaterial().catch(() => true)]);
     nativeMaterial = native;
+    initListSession(boot.sessionId);
+    const view = initialView(boot);
+    const search = listValue("search");
+    useUi.getState().hydrateFilter();
     const items: Record<string, DownloadItem> = {};
     for (const i of boot.items) items[i.id] = i;
     set({
@@ -108,7 +115,8 @@ export const useApp = create<AppState>((set, get) => ({
       settings: boot.settings,
       grabberProjects: boot.grabberProjects,
       // The list it opens on (#213); the compact view has no sidebar to leave it.
-      view: initialView(boot),
+      view,
+      search,
     });
     applyAppearance(boot.settings);
     await onCoreEvent(handleEvent);
@@ -198,6 +206,13 @@ export function handleEvent(e: CoreEvent) {
         postAction: { action: e.payload.action.type, deadline: Date.now() + e.payload.seconds * 1000 },
       });
       break;
+    case "whenDoneChanged": {
+      const kind = e.payload.type;
+      useApp.setState({
+        whenDone: kind === "sleep" || kind === "shutdown" ? kind : "none",
+      });
+      break;
+    }
     case "grabber":
       if (e.payload.event.type === "finished") {
         api.grabberProjects().then((grabberProjects) => useApp.setState({ grabberProjects }));

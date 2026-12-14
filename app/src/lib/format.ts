@@ -67,12 +67,19 @@ export function percent(done: number, total?: number | null): number | null {
   return Math.min(100, (done / total) * 100);
 }
 
+/** Parse "5M", "800k", "2.5 MB" etc. into bytes/s, or null on invalid input. */
+export function parseRateStrict(input: string): number | null {
+  const m = input.trim().match(/^(\d+(?:\.\d+)?)\s*([kmg]?)(?:i?b)?(?:\/s)?$/i);
+  if (!m) return null;
+  const mult = { "": 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[m[2].toLowerCase() as "" | "k" | "m" | "g"];
+  const n = parseFloat(m[1]) * mult;
+  if (!Number.isFinite(n)) return null;
+  return Math.min(Math.round(n), Number.MAX_SAFE_INTEGER);
+}
+
 /** Parse "5M", "800k", "2.5 MB" etc. into bytes/s (0 on failure). */
 export function parseRate(input: string): number {
-  const m = input.trim().match(/^(\d+(?:\.\d+)?)\s*([kmg]?)(?:i?b)?(?:\/s)?$/i);
-  if (!m) return 0;
-  const mult = { "": 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[m[2].toLowerCase() as "" | "k" | "m" | "g"];
-  return Math.round(parseFloat(m[1]) * mult);
+  return parseRateStrict(input) ?? 0;
 }
 
 export function fileExtension(name: string): string {

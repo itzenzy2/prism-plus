@@ -45,6 +45,7 @@ fn matches_capture(i: &DownloadItem, n: &NewItem) -> bool {
             .is_some_and(|(a, b)| a.origin() == b.origin())
     };
     same(&i.url, &n.url)
+        || i.final_url.as_deref().is_some_and(|f| same(f, &n.url))
         || i.referer
             .as_deref()
             .zip(n.referer.as_deref())
@@ -81,9 +82,9 @@ fn validate(item: &DownloadItem, p: &prism_engine::ProbeInfo) -> Result<()> {
             "The file encoding changed"
         );
     }
-    if item.downloaded > 0 || state.as_ref().is_some_and(|r| r.downloaded() > 0) {
+    if state.as_ref().is_some_and(|r| r.resumable && r.downloaded() > 0) {
         anyhow::ensure!(
-            p.resumable && state.as_ref().is_some_and(|r| r.resumable) && expected.is_some(),
+            p.resumable && expected.is_some(),
             "Cannot safely resume this partial file"
         );
     }
@@ -141,6 +142,7 @@ impl Core {
             req.method == prism_engine::HttpMethod::Get,
             "Only GET downloads can be refreshed"
         );
+        let mut from_browser = false;
         if let Some(raw) = url {
             let new_url = http_url(&raw)?;
             if req.url.origin() != new_url.origin() {
@@ -151,16 +153,22 @@ impl Core {
             }
             req.url = new_url;
         } else {
-            let mut s = self.0.state.lock();
-            let p = s
-                .refresh
-                .as_ref()
-                .filter(|p| p.id == id && p.until > Instant::now())
-                .context("Browser refresh expired. Try again.")?;
-            if p.candidate.is_none() {
-                return Ok(false);
-            }
-            let n = s.refresh.take().unwrap().candidate.unwrap();
+            let n = {
+                let mut s = self.0.state.lock();
+                if s.refresh.as_ref().is_some_and(|p| p.until <= Instant::now()) {
+                    s.refresh = None;
+                }
+                let p = s
+                    .refresh
+                    .as_ref()
+                    .filter(|p| p.id == id && p.until > Instant::now())
+                    .context("Browser refresh expired. Try again.")?;
+                let Some(n) = p.candidate.clone() else {
+                    return Ok(false);
+                };
+                n
+            };
+            from_browser = true;
             let fresh: DownloadRequest = serde_json::from_value(jobs::request_json(&n, &settings))?;
             req.url = http_url(fresh.url.as_str())?;
             req.cookies = fresh.cookies;
@@ -173,30 +181,76 @@ impl Core {
         req.destination.file_name = Some(item.file_name.clone());
         let mut probe = req.clone();
         probe.expect_file = true;
-        probe.http = HttpPreference::Auto;
+        let mut used_auto_http = item
+            .request
+            .as_ref()
+            .and_then(|r| r.get("autoHttp"))
+            .and_then(|v| v.as_bool())
+            == Some(true);
+        probe.http = if used_auto_http {
+            HttpPreference::Auto
+        } else {
+            jobs::http_preference(&settings)
+        };
         probe.proxy = Some(jobs::proxy_for(&settings, &probe.url));
         crate::huggingface::authorize(&mut probe, &settings);
-        let p =
-            tokio::time::timeout(Duration::from_secs(20), self.0.engine.probe(&probe)).await??;
-        validate(&item, &p)?;
+        let first = tokio::time::timeout(Duration::from_secs(20), self.0.engine.probe(&probe)).await;
+        let p = match first {
+            Ok(Err(
+                prism_engine::EngineError::BrowserCheck
+                | prism_engine::EngineError::Http { status: 403 },
+            )) if probe.http == HttpPreference::Http1Only => {
+                probe.http = HttpPreference::Auto;
+                used_auto_http = true;
+                tokio::time::timeout(Duration::from_secs(20), self.0.engine.probe(&probe))
+                    .await??
+            }
+            other => other??,
+        };
+        if let Err(e) = validate(&item, &p) {
+            if from_browser {
+                let mut s = self.0.state.lock();
+                if let Some(p) = s.refresh.as_mut().filter(|p| p.id == id) {
+                    if p.until <= Instant::now() {
+                        s.refresh = None;
+                    } else {
+                        p.candidate = None;
+                    }
+                }
+            }
+            return Err(e);
+        }
         let mut updated = item.clone();
         updated.url = req.url.to_string();
         updated.final_url = None;
         updated.referer = req.referer.clone();
         updated.mirrors.clear();
         updated.request = Some(serde_json::to_value(&req)?);
+        if used_auto_http && let Some(r) = updated.request.as_mut() {
+            r["autoHttp"] = serde_json::json!(true);
+        }
         updated.size = p.size.or(item.size);
         updated.error = None;
         updated.status = Status::Paused;
         jobs::set_request_url(&mut updated, req.url.as_str());
+        {
+            let s = self.0.state.lock();
+            anyhow::ensure!(
+                !s.jobs.contains_key(id) && s.items.get(id).is_some_and(|i| i == &item),
+                "Download changed while checking the link. Try again."
+            );
+        }
+        self.0.db.upsert_download(&updated)?;
         {
             let mut s = self.0.state.lock();
             anyhow::ensure!(
                 !s.jobs.contains_key(id) && s.items.get(id).is_some_and(|i| i == &item),
                 "Download changed while checking the link. Try again."
             );
-            self.0.db.upsert_download(&updated)?;
             s.items.insert(id.into(), updated.clone());
+            if s.refresh.as_ref().is_some_and(|p| p.id == id) {
+                s.refresh = None;
+            }
         }
         self.emit(CoreEvent::ItemUpdated(updated));
         self.start_items(&[id.to_owned()]);

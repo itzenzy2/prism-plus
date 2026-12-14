@@ -87,10 +87,10 @@ impl HostLimits {
     }
 
     fn limit_of(&self, e: &Entry) -> usize {
-        let ttl = self.ttl();
+        let now = Instant::now();
         let learned = e
             .learned
-            .filter(|(_, at, _)| at.elapsed() < ttl)
+            .filter(|(_, expires_at, _)| now < *expires_at)
             .map(|(n, _, _)| n);
         match (learned, self.cap()) {
             (Some(a), Some(b)) => a.min(b),
@@ -134,31 +134,37 @@ impl HostLimits {
 
     /// Records that `host` accepts at most `connections` simultaneous connections.
     pub(crate) fn record(&self, host: &str, connections: usize) {
+        let expires_at = Instant::now() + self.ttl();
         let mut g = self.lock();
         g.entry(host.to_string()).or_default().learned =
-            Some((connections.max(1), Instant::now(), epoch_secs()));
+            Some((connections.max(1), expires_at, epoch_secs()));
         drop(g);
         self.changed.notify_waiters();
     }
 
     /// Forgets or sets a learned limit (application import/override).
     pub(crate) fn set(&self, host: &str, connections: Option<usize>) {
+        let expires_at = Instant::now() + self.ttl();
         let mut g = self.lock();
         g.entry(host.to_string()).or_default().learned =
-            connections.map(|c| (c.max(1), Instant::now(), epoch_secs()));
+            connections.map(|c| (c.max(1), expires_at, epoch_secs()));
         drop(g);
         self.changed.notify_waiters();
     }
 
     pub(crate) fn snapshot(&self) -> Vec<(String, u32, u64)> {
-        let ttl = self.ttl();
-        let mut rows: Vec<_> = self
-            .lock()
-            .iter()
+        let now = Instant::now();
+        let mut entries = self.lock();
+        let mut rows: Vec<_> = entries
+            .iter_mut()
             .filter_map(|(host, entry)| {
-                let (n, at, learned) = entry.learned?;
-                let age = at.elapsed();
-                (age < ttl).then(|| (host.clone(), n as u32, learned))
+                let (n, expires_at, learned) = entry.learned?;
+                if now < expires_at {
+                    Some((host.clone(), n as u32, learned))
+                } else {
+                    entry.learned = None;
+                    None
+                }
             })
             .collect();
         rows.sort_unstable();
@@ -168,29 +174,41 @@ impl HostLimits {
     pub(crate) fn restore(&self, rows: Vec<(String, u32, u64)>) {
         let now = epoch_secs();
         let ttl = self.ttl();
+        let mut restored = false;
         let mut entries = self.lock();
         for (host, n, learned) in rows {
-            if learned > now || n == 0 || host.is_empty() {
+            if n == 0 || host.is_empty() || learned > now.saturating_add(300) {
                 continue;
             }
-            let age = Duration::from_secs(now - learned);
+            let age = Duration::from_secs(now.saturating_sub(learned));
             if age < ttl
-                && let Some(at) = Instant::now().checked_sub(age)
+                && let Some(expires_at) = Instant::now().checked_add(ttl - age)
             {
-                entries.entry(host).or_default().learned = Some((n as usize, at, learned));
+                let entry = entries.entry(host).or_default();
+                if entry
+                    .learned
+                    .is_none_or(|(_, existing_expires_at, _)| expires_at > existing_expires_at)
+                {
+                    entry.learned = Some((n as usize, expires_at, learned));
+                    restored = true;
+                }
             }
+        }
+        drop(entries);
+        if restored {
+            self.changed.notify_waiters();
         }
     }
 
     /// All unexpired learned limits.
     pub(crate) fn learned(&self) -> Vec<HostLimit> {
         let g = self.lock();
-        let ttl = self.ttl();
+        let now = Instant::now();
         let mut v: Vec<HostLimit> = g
             .iter()
             .filter_map(|(h, e)| {
                 e.learned
-                    .filter(|(_, at, _)| at.elapsed() < ttl)
+                    .filter(|(_, expires_at, _)| now < *expires_at)
                     .map(|(n, _, _)| HostLimit {
                         host: h.clone(),
                         connections: n as u32,
@@ -256,6 +274,19 @@ mod tests {
         assert_eq!(h.limit("old"), None);
         assert_eq!(h.limit("new"), Some(2));
         assert!(h.snapshot()[0].2 <= now - 29);
+    }
+
+    #[test]
+    fn restore_survives_reboot_when_age_exceeds_uptime() {
+        let h = HostLimits::new(None, Duration::from_secs(24 * 3600));
+        let now = epoch_secs();
+        let learned_22h_ago = now.saturating_sub(22 * 3600);
+        h.restore(vec![("cdn.example".into(), 3, learned_22h_ago)]);
+        assert_eq!(h.limit("cdn.example"), Some(3));
+        assert_eq!(
+            h.snapshot(),
+            vec![("cdn.example".into(), 3, learned_22h_ago)]
+        );
     }
 
     #[tokio::test]

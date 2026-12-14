@@ -84,9 +84,13 @@ function save(p: Persisted) {
 /** `missing`: finished downloads whose file is gone (#225), shown only while there are some. */
 export type StatusFilter = "all" | "active" | "queued" | "completed" | "failed" | "missing";
 
+const VALID_FILTERS: StatusFilter[] = ["all", "active", "queued", "completed", "failed", "missing"];
+const readFilter = (): StatusFilter => VALID_FILTERS.find((v) => v === listValue("filter")) ?? "all";
+
 interface UiState extends Persisted {
   filter: StatusFilter;
   setFilter: (f: StatusFilter) => void;
+  hydrateFilter: () => void;
   sheet: Sheet | null;
   dialog: Dialog | null;
   menu: MenuState | null;
@@ -112,8 +116,9 @@ const persisted = (s: UiState): Persisted => ({ bottomOpen: s.bottomOpen, bottom
 
 export const useUi = create<UiState>((set, get) => ({
   ...load(),
-  filter: (["all","active","queued","completed","failed","missing"] as StatusFilter[]).find(v => v === listValue("filter")) ?? "all",
+  filter: readFilter(),
   setFilter: (filter) => { saveListValue("filter", filter); set({ filter }); },
+  hydrateFilter: () => set({ filter: readFilter() }),
   sheet: null,
   dialog: null,
   menu: null,

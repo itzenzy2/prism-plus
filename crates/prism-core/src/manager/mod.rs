@@ -109,7 +109,7 @@ pub(crate) struct State {
     pub grabbers: HashMap<String, crate::grabber::CancelFlag>,
     finish: Option<(PostAction, HashSet<String>)>,
     refresh: Option<recovery::PendingRefresh>,
-    pub http_logs: HashMap<String, VecDeque<String>>,
+    pub http_logs: HashMap<String, Vec<String>>,
     pub speed_history: HashMap<String, VecDeque<u64>>,
     /// Items whose row must be persisted at the next checkpoint.
     pub dirty: HashSet<String>,
@@ -133,7 +133,7 @@ pub(crate) struct Inner {
     pub ipc: Mutex<Option<crate::ipc::IpcServer>>,
     pub clipboard: Mutex<Option<crate::clipboard::ClipboardMonitor>>,
     host_snapshot: Mutex<Option<String>>,
-    pub post_action_cancel: Mutex<Option<tokio_util::sync::CancellationToken>>,
+    pub post_action_cancel: Mutex<Option<(u64, tokio_util::sync::CancellationToken)>>,
     /// Last time the browser extension talked to us (ms since epoch, 0 = never).
     pub ext_seen: std::sync::atomic::AtomicI64,
     /// ffmpeg resolved by the video service (managed or system), for the engine's remuxer.
@@ -972,8 +972,12 @@ impl Core {
     /// Download again from scratch (keeps settings, discards data).
     pub fn redownload(&self, id: &str) -> Result<()> {
         let _rt = crate::rt::enter();
-        if let Some(job) = self.0.state.lock().jobs.remove(id) {
-            job.cancel(true);
+        {
+            let mut s = self.0.state.lock();
+            if let Some(job) = s.jobs.remove(id) {
+                job.cancel(true);
+            }
+            s.http_logs.remove(id);
         }
         let item = self.item(id).ok_or_else(|| anyhow!("unknown item"))?;
         remove_item_files(&item);
@@ -992,6 +996,11 @@ impl Core {
         let st = self.0.state.lock();
         let item = st.items.get(id)?.clone();
         let job = st.jobs.get(id);
+        let http_log = job
+            .map(|j| j.http_log())
+            .filter(|log| !log.is_empty())
+            .or_else(|| st.http_logs.get(id).cloned())
+            .unwrap_or_default();
         Some(ItemDetails {
             segments: job
                 .map(|j| j.segments())
@@ -1002,11 +1011,7 @@ impl Core {
                 .get(id)
                 .map(|h| h.iter().copied().collect())
                 .unwrap_or_default(),
-            http_log: st
-                .http_logs
-                .get(id)
-                .map(|log| log.iter().cloned().collect())
-                .unwrap_or_default(),
+            http_log,
             torrent: job.and_then(|j| j.torrent_details(self)),
             item,
         })
@@ -1143,7 +1148,15 @@ impl Core {
     async fn handle_outcome(&self, outcome: JobOutcome) {
         self.save_host_limits();
         let id = outcome.id.clone();
-        self.0.state.lock().jobs.remove(&id);
+        {
+            let mut s = self.0.state.lock();
+            if let Some(job) = s.jobs.remove(&id) {
+                let log = job.http_log();
+                if !log.is_empty() {
+                    s.http_logs.insert(id.clone(), log);
+                }
+            }
+        }
         platform_keep_awake(self);
         match outcome.result {
             jobs::JobResult::Completed { path, size } => {

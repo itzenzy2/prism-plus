@@ -31,7 +31,7 @@ use crate::error::EngineError;
 use crate::filename::{self, part_path_for};
 use crate::http::client::{ClientSpec, base_tls_config, build_client};
 use crate::http::fetcher::error_chain;
-use crate::http::{base_headers, header_string, parse_content_range};
+use crate::http::{base_headers, header_string, merged_cookies, parse_content_range};
 use crate::job::{Command, JobShared, ProgressSource, StopReason};
 use crate::limiter::{RateLimiter, acquire_all};
 use crate::progress::{
@@ -164,11 +164,8 @@ pub async fn list_variants(
         pool_max_idle: 1,
     };
     let client = build_client(&spec)?;
-    let headers = base_headers(
-        &probe.headers,
-        probe.cookies.as_deref(),
-        probe.referer.as_deref(),
-    )?;
+    let cookies = merged_cookies(&probe.headers, probe.cookies.as_deref());
+    let headers = base_headers(&probe.headers, cookies.as_deref(), probe.referer.as_deref())?;
     let (text, manifest_url) = fetch_text(&client, &headers, &probe.url).await?;
     let kind = detect_kind(probe.kind, &manifest_url, &text)?;
     let variants = match kind {
@@ -1059,12 +1056,14 @@ async fn run_inner(
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| cfg.user_agent.clone()),
         tls: engine.tls().map_err(fail)?,
-        cookies: Default::default(), job: Default::default(),
+        cookies: Default::default(),
+        job: Arc::downgrade(job),
         pool_max_idle: connections,
     };
     let client = build_client(&spec).map_err(fail)?;
+    let cookies = merged_cookies(&req.headers, req.cookies.as_deref());
     let headers = StreamHeaders::new(
-        base_headers(&req.headers, req.cookies.as_deref(), req.referer.as_deref()).map_err(fail)?,
+        base_headers(&req.headers, cookies.as_deref(), req.referer.as_deref()).map_err(fail)?,
         req.url.clone(),
     );
 

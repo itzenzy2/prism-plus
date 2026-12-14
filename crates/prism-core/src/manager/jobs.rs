@@ -148,6 +148,13 @@ impl Job {
         }
     }
 
+    pub(super) fn http_log(&self) -> Vec<String> {
+        match self {
+            Job::Engine(j) => j.handle.http_log(),
+            Job::Video(_) | Job::Torrent(_) => Vec::new(),
+        }
+    }
+
     pub fn torrent_details(&self, core: &Core) -> Option<TorrentDetails> {
         match self {
             Job::Torrent(j) => j.details(core),
@@ -742,21 +749,6 @@ fn spawn_engine(core: &Core, item: &DownloadItem, media: bool) -> Result<Job> {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => break,
             };
-            if let DownloadEvent::HttpLog { line } = ev {
-                let mut state = core2.0.state.lock();
-                if !state.items.contains_key(&id) {
-                    continue;
-                }
-                let log = state.http_logs.entry(id.clone()).or_default();
-                if log.len() >= 100 {
-                    log.pop_front();
-                }
-                log.push_back(format!(
-                    "{} {line}",
-                    chrono::Local::now().format("%H:%M:%S")
-                ));
-                continue;
-            }
             let Some(job2) = job2.upgrade() else { break };
             match ev {
                 DownloadEvent::Probed(p) => {
@@ -1797,6 +1789,21 @@ impl TorrentJob {
             }
         };
         *self.hash.lock() = Some(hash.clone());
+        let mut last_cfg: Option<(u64, u64, bool)> = None;
+        {
+            let (down, opts) = {
+                let state = core.0.state.lock();
+                let current = state.items.get(&item.id).unwrap_or(item);
+                (
+                    current.speed_limit,
+                    super::TorrentOptions::for_item(current, &state.settings),
+                )
+            };
+            let cfg = (down, opts.upload_bps, opts.sequential);
+            if engine.configure(&hash, cfg.0, cfg.1, cfg.2) {
+                last_cfg = Some(cfg);
+            }
+        }
         let started = Instant::now();
         let mut stall = prism_torrent::StallWatch::new(started);
         let mut uploaded = spec.get("uploaded").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1826,7 +1833,13 @@ impl TorrentJob {
                     }
                     (down, opts)
                 };
-                engine.configure(&hash, down, opts.upload_bps, opts.sequential);
+                let cfg = (down, opts.upload_bps, opts.sequential);
+                if p.state != prism_torrent::TorrentState::Initializing
+                    && last_cfg != Some(cfg)
+                    && engine.configure(&hash, cfg.0, cfg.1, cfg.2)
+                {
+                    last_cfg = Some(cfg);
+                }
                 // The torrent's name is the sender's: as the item's file name it must be one
                 // name, not a path (GHSA-p4jr-mgjh-7vfr).
                 if let Some(name) = p.name.as_deref().map(super::sanitize_name)
@@ -1858,6 +1871,7 @@ impl TorrentJob {
                     if let Err(e) = engine.restart(&hash).await {
                         tracing::warn!(id = %item.id, "could not restart a stalled torrent: {e:#}");
                     }
+                    last_cfg = None;
                 }
                 *self.last.lock() = Some(p);
             } else if started.elapsed() > Duration::from_secs(5) && !engine.is_managed(&hash) {

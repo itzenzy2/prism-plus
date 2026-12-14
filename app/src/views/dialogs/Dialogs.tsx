@@ -1,5 +1,5 @@
 import { openUrl } from "../../lib/links";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Checkbox, Field, RateField, Segmented, Select, Stepper, TextArea, TextField } from "../../components/Controls";
 import { Modal } from "../../components/Modal";
 import { FileTile } from "../../components/Visuals";
@@ -485,17 +485,26 @@ export function RefreshUrlDialog({ id, onClose }: { id: string | null; onClose: 
   const [url, setUrl] = useState("");
   const [waiting, setWaiting] = useState(false);
   const [checking, setChecking] = useState(false);
+  const activeIdRef = useRef<string | null>(id);
+  activeIdRef.current = id;
+
   useEffect(() => {
     setUrl("");
     setWaiting(false);
+    setChecking(false);
     if (id) return () => { void api.waitForAddress(id, false).catch(() => {}); };
   }, [id]);
+
+  useEffect(() => {
+    if (id && !item) onClose();
+  }, [id, item, onClose]);
+
   useEffect(() => {
     if (!waiting || !id) return;
     let live = true;
     let timer: number;
     const poll = async () => {
-      const result = await attempt(api.refreshAddress(id), "Could not refresh the address");
+      const result = await attempt(api.refreshAddress(id), t("Could not refresh the address"));
       if (!live) return;
       if (result === false) timer = window.setTimeout(poll, 700);
       else {
@@ -506,44 +515,61 @@ export function RefreshUrlDialog({ id, onClose }: { id: string | null; onClose: 
     timer = window.setTimeout(poll, 700);
     return () => { live = false; window.clearTimeout(timer); };
   }, [id, waiting, onClose]);
+
   const save = async () => {
-    if (!item || !url.trim() || checking || waiting) return;
+    const targetId = id;
+    if (!item || !targetId || !url.trim() || checking || waiting) return;
     setChecking(true);
-    const ok = await attempt(api.refreshAddress(item.id, url.trim()), t("The new address was rejected"));
+    const ok = await attempt(api.refreshAddress(targetId, url.trim()), t("The new address was rejected"));
+    if (activeIdRef.current !== targetId) return;
     setChecking(false);
     if (ok) {
       toast(t("Address refreshed"), { kind: "success", body: t("The download resumes from where it stopped.") });
       onClose();
     }
   };
+
   const browser = async () => {
-    if (!item) return;
+    const targetId = id;
+    if (!item || !targetId) return;
+    const targetUrl = item.referer?.match(/^https?:/i) ? item.referer : item.url;
     try {
-      await api.waitForAddress(item.id, true);
+      await api.waitForAddress(targetId, true);
+      if (activeIdRef.current !== targetId) {
+        void api.waitForAddress(targetId, false).catch(() => {});
+        return;
+      }
       setWaiting(true);
-      await openUrl(item.referer?.match(/^https?:/i) ? item.referer : item.url);
+      await openUrl(targetUrl);
     } catch (e) {
+      await api.waitForAddress(targetId, false).catch(() => {});
+      if (activeIdRef.current !== targetId) return;
       setWaiting(false);
-      await api.waitForAddress(item.id, false).catch(() => {});
-      toast("Could not start browser refresh", {kind:"error", body:String(e)});
+      toast(t("Could not start browser refresh"), { kind: "error", body: String(e) });
     }
   };
+
   return (
     <Modal open={!!item} onClose={onClose} width={530} title={t("Refresh download address")}
       icon={<Icon name="refresh-url" size={18} className="text-accent" />}
       footer={<>
-        <button type="button" className="btn" disabled={waiting || checking} onClick={browser}>Refresh in browser</button>
+        <button type="button" className="btn" disabled={waiting || checking} onClick={browser}>{t("Refresh in browser")}</button>
         <span className="spacer" />
         <button type="button" className="btn btn--ghost" onClick={onClose} disabled={checking}>{t("Cancel")}</button>
         <button type="button" className="btn btn--primary" disabled={!url.trim() || checking || waiting} onClick={save}>
-          {checking ? "Checking..." : t("Use new address")}
+          {checking ? t("Checking…") : t("Use new address")}
         </button>
       </>}>
       <p className="dialog-text">{waiting
-        ? "Click the same download in your browser within two minutes. Keep this dialog open. Prism will check the link before resuming."
+        ? t("Click the same download in your browser within two minutes. Keep this dialog open. Prism will check the link before resuming.")
         : t("Expired links (403 / 410) can be replaced without losing progress. Open the original page again, copy the fresh download link and paste it here — Prism checks that it is the same file.")}</p>
-      <Field label={t("Current address")}><span className="input input--readonly"><span className="selectable ellipsis">{item?.url}</span></span></Field>
-      {!waiting && <p className="dialog-text">For a new sign-in session, choose Refresh in browser and download {item?.fileName} again.</p>}
+      <Field label={t("Current address")}>
+        <div className="input input--readonly">
+          <Icon name="link" size={15} />
+          <span className="input__value t-mono selectable ellipsis">{item?.url}</span>
+        </div>
+      </Field>
+      {!waiting && <p className="dialog-text">{t("For a new sign-in session, choose Refresh in browser and download {name} again.", { name: item?.fileName ?? "" })}</p>}
       {!waiting && <Field label={t("New address")}>
         <TextField value={url} onChange={setUrl} label={t("New address")} mono icon="link" placeholder="https://..." autoFocus onEnter={save} />
       </Field>}

@@ -105,21 +105,33 @@ impl VideoService {
     pub fn set_options(&self, opts: VideoOptions) {
         if let Ok(mut o) = self.inner.opts.write() {
             if o.cookies_from_browser != opts.cookies_from_browser {
-                *self.inner.locked_browser.write().unwrap() = None;
+                *self
+                    .inner
+                    .locked_browser
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
             }
             *o = opts;
         }
     }
 
     pub fn options(&self) -> VideoOptions {
-        let mut opts = self
-            .inner
+        self.inner
             .opts
             .read()
             .map(|o| o.clone())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    fn effective_options(&self) -> VideoOptions {
+        let mut opts = self.options();
         if opts.cookies_from_browser.is_some()
-            && opts.cookies_from_browser == *self.inner.locked_browser.read().unwrap()
+            && opts.cookies_from_browser
+                == *self
+                    .inner
+                    .locked_browser
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
         {
             opts.cookies_from_browser = None;
         }
@@ -130,12 +142,20 @@ impl VideoService {
         if cfg!(windows)
             && opts.cookies_from_browser.as_deref().is_some_and(|b| {
                 matches!(
-                    b.split([':', '+']).next(),
+                    b.trim()
+                        .split([':', '+'])
+                        .next()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref(),
                     Some("chrome" | "chromium" | "edge" | "brave" | "opera" | "vivaldi")
                 )
             })
         {
-            *self.inner.locked_browser.write().unwrap() = opts.cookies_from_browser.clone();
+            *self
+                .inner
+                .locked_browser
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = opts.cookies_from_browser.clone();
         }
         without_browser_cookies(opts, e)
     }
@@ -411,7 +431,7 @@ impl VideoService {
     }
 
     async fn probe_opts(&self, url: &str, ctx: &RequestContext) -> Result<Probe> {
-        let opts = self.options();
+        let opts = self.effective_options();
         match self.probe_with(url, ctx, &opts).await {
             Err(e) if e.is_cookie_read_failure() && opts.cookies_from_browser.is_some() => self
                 .probe_with(url, ctx, &self.cookie_retry(&opts, &e))
@@ -517,7 +537,7 @@ impl VideoService {
 
     /// Full yt-dlp argument list for a job (`cookie_file` = path of the temp cookies.txt, if any).
     pub fn ytdlp_command_line(&self, job: &YtDlpJob, cookie_file: Option<&Path>) -> Vec<String> {
-        self.command_line_with(job, cookie_file, &self.options())
+        self.command_line_with(job, cookie_file, &self.effective_options())
     }
 
     fn command_line_with(
@@ -568,7 +588,7 @@ impl VideoService {
         progress: UnboundedSender<YtProgress>,
         cancel: CancellationToken,
     ) -> Result<PathBuf> {
-        let opts = self.options();
+        let opts = self.effective_options();
         match self
             .run_ytdlp_with(job, progress.clone(), cancel.clone(), &opts)
             .await
@@ -594,23 +614,39 @@ impl VideoService {
         if !job.output_dir.as_os_str().is_empty() {
             tokio::fs::create_dir_all(&job.output_dir).await?;
         }
-        // An MP4 that yt-dlp's ffmpeg writes gets the movie timescale pinned too (#241).
+        // An MP4 that yt-dlp's ffmpeg writes gets the movie timescale pinned too (#241), and
+        // `-movflags +faststart` when enabled (even on ffmpeg < 5.0 without `-movie_timescale`).
         let pinned;
         let mut pin = ffmpeg::ytdlp_movie_timescale_args(&job.args);
-        if opts.mp4_faststart {
-            for value in pin.iter_mut().skip(1).step_by(2) {
-                value.push_str(" -movflags +faststart");
+        let job = if !pin.is_empty() {
+            let knows_timescale = match self.tool_paths().ffmpeg {
+                Some(ff) => ffmpeg::knows_movie_timescale(&ff).await,
+                None => false,
+            };
+            let mut flags = Vec::new();
+            if knows_timescale {
+                flags.push("-movie_timescale 1000");
             }
-        }
-        let job = match self.tool_paths().ffmpeg {
-            Some(ff) if !pin.is_empty() && ffmpeg::knows_movie_timescale(&ff).await => {
+            if opts.mp4_faststart {
+                flags.push("-movflags +faststart");
+            }
+            if flags.is_empty() {
+                job
+            } else {
+                let suffix = flags.join(" ");
+                for value in pin.iter_mut().skip(1).step_by(2) {
+                    if let Some((prefix, _)) = value.split_once("-movie_timescale 1000") {
+                        *value = format!("{prefix}{suffix}");
+                    }
+                }
                 pinned = YtDlpJob {
                     args: [job.args.clone(), pin].concat(),
                     ..job.clone()
                 };
                 &pinned
             }
-            _ => job,
+        } else {
+            job
         };
         let cookie_file = probe::write_cookie_file(&job.url, &job.context)?;
         let args = self.command_line_with(job, cookie_file.as_ref().map(|f| f.0.as_path()), opts);
@@ -747,15 +783,29 @@ mod tests {
     fn locked_chromium_profile_is_skipped_until_the_browser_changes() {
         let tmp = tempfile::tempdir().unwrap();
         let mut opts = VideoOptions {
-            cookies_from_browser: Some("chrome:Default".into()),
+            cookies_from_browser: Some("chrome".into()),
             ..Default::default()
         };
         let svc = VideoService::new(tmp.path().to_owned(), opts.clone());
         svc.cookie_retry(&opts, &failed("Could not copy Chrome cookie database"));
         svc.set_options(opts.clone());
-        assert!(svc.options().cookies_from_browser.is_none());
+        assert!(svc.effective_options().cookies_from_browser.is_none());
+        assert_eq!(svc.options().cookies_from_browser.as_deref(), Some("chrome"));
+
+        // Case-insensitive browser name matching ("Chrome").
+        opts.cookies_from_browser = Some("Chrome".into());
+        svc.set_options(opts.clone());
+        assert_eq!(svc.effective_options().cookies_from_browser.as_deref(), Some("Chrome"));
+        svc.cookie_retry(&opts, &failed("Could not copy Chrome cookie database"));
+        assert!(svc.effective_options().cookies_from_browser.is_none());
+        assert_eq!(svc.options().cookies_from_browser.as_deref(), Some("Chrome"));
+
         opts.cookies_from_browser = Some("firefox".into());
         svc.set_options(opts);
+        assert_eq!(
+            svc.effective_options().cookies_from_browser.as_deref(),
+            Some("firefox")
+        );
         assert_eq!(
             svc.options().cookies_from_browser.as_deref(),
             Some("firefox")

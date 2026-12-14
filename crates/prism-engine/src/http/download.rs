@@ -10,9 +10,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use url::Url;
 
 use super::auth::AuthState;
-use super::client::ClientSpec;
+use super::client::{ClientSpec, SessionCookies};
 use super::fetcher::{HttpFactory, HttpFetcher, ProbeMode};
-use super::{HttpCtx, Sources, Validators, base_headers, strong_etag};
+use super::{HttpCtx, Sources, Validators, base_headers, merged_cookies, strong_etag};
 use crate::backoff::Backoff;
 use crate::engine::EngineInner;
 use crate::error::EngineError;
@@ -49,7 +49,22 @@ pub(crate) fn build_ctx(
     final_url: Option<Url>,
     job: std::sync::Weak<JobShared>,
 ) -> Result<Arc<HttpCtx>, EngineError> {
+    build_ctx_with_cookies(engine, req, url, final_url, job, None)
+}
+
+pub(crate) fn build_ctx_with_cookies(
+    engine: &EngineInner,
+    req: &DownloadRequest,
+    url: Url,
+    final_url: Option<Url>,
+    job: std::sync::Weak<JobShared>,
+    cookies: Option<Arc<SessionCookies>>,
+) -> Result<Arc<HttpCtx>, EngineError> {
     let cfg = engine.config();
+    let cookies = cookies.unwrap_or_else(|| {
+        let merged = merged_cookies(&req.headers, req.cookies.as_deref());
+        Arc::new(SessionCookies::new(&url, merged.as_deref()))
+    });
     let spec = ClientSpec {
         proxy: req
             .proxy
@@ -65,10 +80,7 @@ pub(crate) fn build_ctx(
             .unwrap_or_else(|| cfg.user_agent.clone()),
         tls: engine.tls()?,
         pool_max_idle: 1,
-        cookies: Arc::new(super::client::SessionCookies::new(
-            &url,
-            req.cookies.as_deref(),
-        )),
+        cookies,
         job,
     };
     Ok(Arc::new(HttpCtx {
@@ -178,6 +190,7 @@ impl UrlChanger for HttpUrlChanger {
             self.ctx
                 .sources
                 .replace_primary(url.clone(), Some(final_url.clone()));
+            self.ctx.spec.cookies.set_origin(url.origin());
             self.ctx.source_generation.fetch_add(1, Ordering::AcqRel);
             let mut m = self.job.meta();
             m.url = url;
@@ -384,7 +397,14 @@ async fn setup(
                 {
                     let mut req_auto = req.clone();
                     req_auto.http = crate::request::HttpPreference::Auto;
-                    ctx = build_ctx(engine, &req_auto, url.clone(), None, Arc::downgrade(job))?;
+                    ctx = build_ctx_with_cookies(
+                        engine,
+                        &req_auto,
+                        url.clone(),
+                        None,
+                        Arc::downgrade(job),
+                        Some(ctx.spec.cookies.clone()),
+                    )?;
                     fetcher = HttpFetcher::new(ctx.clone(), 0);
                     with_retries!(job, max_retries, fetcher.probe(first_chunk, use_ranges))
                 }

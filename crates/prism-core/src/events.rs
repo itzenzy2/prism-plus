@@ -145,6 +145,8 @@ pub enum CoreEvent {
         action: PostAction,
         seconds: u32,
     },
+    /// The session's one-shot "When done" action was armed, changed, or disarmed.
+    WhenDoneChanged(PostAction),
     PlaySound {
         kind: String,
     },

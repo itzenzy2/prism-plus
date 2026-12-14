@@ -8,10 +8,12 @@ use crate::scheduler;
 use anyhow::{Result, anyhow};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Seconds the user gets to cancel a shutdown/sleep/hibernate after a queue finishes.
 const POST_ACTION_GRACE_SECS: u32 = 30;
+static POST_ACTION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl Core {
     // ----- categories ---------------------------------------------------------------------------
@@ -394,6 +396,7 @@ impl Core {
             tracing::info!(queue = %id, "schedule: starting queue");
             self.start_queue(&id);
         }
+        let mut queue_post_action_ran = false;
         for (id, on_complete) in stops {
             tracing::info!(queue = %id, "schedule: stopping queue");
             self.stop_queue(&id);
@@ -402,46 +405,70 @@ impl Core {
             if on_complete != PostAction::None {
                 tracing::info!(queue = %id, "schedule: finish action after the stop time");
                 self.run_post_action(on_complete);
+                queue_post_action_ran = true;
             }
         }
         self.admit();
-        self.detect_finished_queues();
-        self.check_finish();
+        if self.detect_finished_queues() {
+            queue_post_action_ran = true;
+        }
+        if queue_post_action_ran {
+            if self.0.state.lock().finish.take().is_some() {
+                self.emit(CoreEvent::WhenDoneChanged(PostAction::None));
+            }
+        } else {
+            self.check_finish();
+        }
     }
 
     /// Session only. Track this batch so a pause, removal or failure never counts as success.
     pub fn when_done(&self, change: Option<PostAction>) -> Result<PostAction> {
-        let mut st = self.0.state.lock();
-        if let Some(action) = change {
-            anyhow::ensure!(
-                matches!(
-                    action,
-                    PostAction::None | PostAction::Sleep | PostAction::Shutdown
-                ),
-                "Unsupported action"
-            );
-            st.finish = if action == PostAction::None {
-                None
-            } else {
-                let ids: HashSet<_> = st
-                    .items
-                    .values()
-                    .filter(|i| !i.trashed && (i.status.is_active() || i.status == Status::Queued))
-                    .map(|i| i.id.clone())
-                    .collect();
-                anyhow::ensure!(!ids.is_empty(), "Start a download first");
-                Some((action, ids))
-            };
+        let (current, changed) = {
+            let mut st = self.0.state.lock();
+            let before = st
+                .finish
+                .as_ref()
+                .map(|(a, _)| a.clone())
+                .unwrap_or_default();
+            if let Some(action) = change {
+                anyhow::ensure!(
+                    matches!(
+                        action,
+                        PostAction::None | PostAction::Sleep | PostAction::Shutdown
+                    ),
+                    "Unsupported action"
+                );
+                st.finish = if action == PostAction::None {
+                    None
+                } else {
+                    let ids: HashSet<_> = st
+                        .items
+                        .values()
+                        .filter(|i| {
+                            !i.trashed && (i.status.is_active() || i.status == Status::Queued)
+                        })
+                        .map(|i| i.id.clone())
+                        .collect();
+                    anyhow::ensure!(!ids.is_empty(), "Start a download first");
+                    Some((action, ids))
+                };
+            }
+            let current = st
+                .finish
+                .as_ref()
+                .map(|(a, _)| a.clone())
+                .unwrap_or_default();
+            let changed = current != before;
+            (current, changed)
+        };
+        if changed {
+            self.emit(CoreEvent::WhenDoneChanged(current.clone()));
         }
-        Ok(st
-            .finish
-            .as_ref()
-            .map(|(a, _)| a.clone())
-            .unwrap_or_default())
+        Ok(current)
     }
 
     fn check_finish(&self) {
-        let action = {
+        let (action, disarmed) = {
             let mut s = self.0.state.lock();
             let Some((action, mut ids)) = s.finish.take() else {
                 return;
@@ -457,18 +484,25 @@ impl Core {
                     i.trashed || matches!(i.status, Status::Failed | Status::Paused | Status::Idle)
                 })
             }) {
-                return;
-            }
-            if !s.jobs.is_empty() || !ids.iter().all(|id| s.items[id].status == Status::Completed) {
+                (None, true)
+            } else if !s.jobs.is_empty()
+                || !ids.iter().all(|id| s.items[id].status == Status::Completed)
+            {
                 s.finish = Some((action, ids));
                 return;
+            } else {
+                (Some(action), true)
             }
-            action
         };
-        self.schedule_action(action, true);
+        if disarmed {
+            self.emit(CoreEvent::WhenDoneChanged(PostAction::None));
+        }
+        if let Some(action) = action {
+            self.schedule_action(action, true);
+        }
     }
 
-    fn detect_finished_queues(&self) {
+    fn detect_finished_queues(&self) -> bool {
         let finished: Vec<Queue> = {
             let mut st = self.0.state.lock();
             let mut done = Vec::new();
@@ -491,6 +525,7 @@ impl Core {
             }
             done
         };
+        let mut ran_post_action = false;
         for q in finished {
             self.save_queues();
             tracing::info!(queue = %q.id, "queue finished");
@@ -505,6 +540,9 @@ impl Core {
                 });
             }
             if q.schedule.enabled || q.schedule.on_complete != PostAction::None {
+                if q.schedule.on_complete != PostAction::None {
+                    ran_post_action = true;
+                }
                 self.run_post_action(q.schedule.on_complete.clone());
             }
             if q.schedule.once_date.is_some() {
@@ -513,6 +551,7 @@ impl Core {
                 let _ = self.upsert_queue(q2);
             }
         }
+        ran_post_action
     }
 
     /// Run a post-queue action. Power actions wait for a grace period the user can cancel.
@@ -534,8 +573,10 @@ impl Core {
             }
             PostAction::Exit => self.emit(CoreEvent::ExitRequested),
             power => {
+                let id = POST_ACTION_SEQ.fetch_add(1, Ordering::Relaxed);
                 let token = tokio_util::sync::CancellationToken::new();
-                if let Some(old) = self.0.post_action_cancel.lock().replace(token.clone()) {
+                if let Some((_, old)) = self.0.post_action_cancel.lock().replace((id, token.clone()))
+                {
                     old.cancel();
                 }
                 self.emit(CoreEvent::PostActionPending {
@@ -548,7 +589,24 @@ impl Core {
                         _ = token.cancelled() => tracing::info!("post action cancelled"),
                         _ = tokio::time::sleep(Duration::from_secs(POST_ACTION_GRACE_SECS as u64)) => {
                             core.checkpoint().await;
-                            if token.is_cancelled() || (require_idle && core.0.state.lock().items.values().any(|i| !i.trashed && (i.status.is_active() || i.status==Status::Queued))) { return; }
+                            let should_run = !token.is_cancelled()
+                                && !(require_idle
+                                    && core
+                                        .0
+                                        .state
+                                        .lock()
+                                        .items
+                                        .values()
+                                        .any(|i| !i.trashed && (i.status.is_active() || i.status == Status::Queued)));
+                            {
+                                let mut g = core.0.post_action_cancel.lock();
+                                if g.as_ref().is_some_and(|(cur_id, _)| *cur_id == id) {
+                                    *g = None;
+                                }
+                            }
+                            if !should_run {
+                                return;
+                            }
                             let a = match power {
                                 PostAction::Sleep => PowerAction::Sleep,
                                 PostAction::Hibernate => PowerAction::Hibernate,
@@ -566,7 +624,7 @@ impl Core {
     }
 
     pub fn cancel_post_action(&self) {
-        if let Some(t) = self.0.post_action_cancel.lock().take() {
+        if let Some((_, t)) = self.0.post_action_cancel.lock().take() {
             t.cancel();
         }
     }
@@ -707,5 +765,88 @@ mod tests {
             assert_eq!(countdown, status == Status::Completed);
             assert_eq!(core.when_done(None).unwrap(), PostAction::None);
         }
+    }
+
+    #[tokio::test]
+    async fn check_finish_emits_when_done_changed_and_skips_queue_post_action_collision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_in(tmp.path()).await;
+        let mut rx = core.subscribe();
+
+        // Arming and disarming via check_finish emits WhenDoneChanged.
+        core.0.state.lock().items.insert(
+            "d1".into(),
+            DownloadItem {
+                id: "d1".into(),
+                status: Status::Downloading,
+                ..Default::default()
+            },
+        );
+        core.when_done(Some(PostAction::Sleep)).unwrap();
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.contains(&CoreEvent::WhenDoneChanged(PostAction::Sleep)),
+            "{events:?}"
+        );
+
+        core.0.state.lock().items.get_mut("d1").unwrap().status = Status::Paused;
+        core.check_finish();
+        events.clear();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.contains(&CoreEvent::WhenDoneChanged(PostAction::None)),
+            "{events:?}"
+        );
+
+        // Queue finishing with a non-None on_complete clears s.finish without firing when_done.
+        {
+            let mut st = core.0.state.lock();
+            st.items.insert(
+                "qitem".into(),
+                DownloadItem {
+                    id: "qitem".into(),
+                    queue_id: Some("main".into()),
+                    status: Status::Downloading,
+                    ..Default::default()
+                },
+            );
+            let q = st.queues.iter_mut().find(|q| q.id == "main").unwrap();
+            q.running = true;
+            q.schedule.on_complete = PostAction::Sound;
+            st.queue_was_busy.insert("main".into());
+        }
+        core.when_done(Some(PostAction::Sleep)).unwrap();
+        // Drain WhenDoneChanged(Sleep).
+        while rx.try_recv().is_ok() {}
+        core.0.state.lock().items.get_mut("qitem").unwrap().status = Status::Completed;
+
+        core.queue_tick();
+        events.clear();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events.contains(&CoreEvent::PlaySound {
+                kind: "queue".into()
+            }),
+            "queue on_complete should fire: {events:?}"
+        );
+        assert!(
+            events.contains(&CoreEvent::WhenDoneChanged(PostAction::None)),
+            "WhenDoneChanged(None) should be emitted when disarmed: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, CoreEvent::PostActionPending { .. })),
+            "check_finish must not collide with queue on_complete: {events:?}"
+        );
+        assert_eq!(core.when_done(None).unwrap(), PostAction::None);
+        assert!(core.0.post_action_cancel.lock().is_none());
     }
 }

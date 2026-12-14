@@ -43,10 +43,20 @@ fn can_self_update() -> bool {
     }
 }
 
+fn updater_disabled(app: &AppHandle) -> bool {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|u| u.get("endpoints"))
+        .and_then(|e| e.as_array())
+        .is_none_or(|endpoints| endpoints.is_empty())
+}
+
 #[tauri::command]
 pub async fn check_update(app: AppHandle) -> CmdResult<Option<UpdateInfo>> {
-    // The Store installs updates itself: never offer a download from GitHub there.
-    if crate::packaged::is_packaged() {
+    // The Store installs updates itself, and Prism Plus disables upstream updates.
+    if crate::packaged::is_packaged() || updater_disabled(&app) {
         return Ok(None);
     }
     let updater = app.updater().map_err(|e| e.to_string())?;
@@ -64,6 +74,9 @@ pub async fn check_update(app: AppHandle) -> CmdResult<Option<UpdateInfo>> {
 
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> CmdResult<()> {
+    if updater_disabled(&app) {
+        return Err("In-app updates are disabled for Prism Plus.".into());
+    }
     if !can_self_update() {
         return Err("This installation is updated by your package manager or by hand.".into());
     }

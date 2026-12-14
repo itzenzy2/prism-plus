@@ -7,7 +7,7 @@ import { formatBytes, formatSpeed } from "../lib/format";
 import { t, tr } from "../lib/i18n";
 import { displayName } from "../lib/present";
 import { isActive, useApp } from "../lib/store";
-import { attempt, useUi } from "../lib/ui";
+import { attempt, type MenuEntry, useUi } from "../lib/ui";
 
 /** Glass status bar overlaying the bottom of the list. */
 export function StatusBar() {
@@ -22,14 +22,14 @@ export function StatusBar() {
   // The sidebar shows the total speed and the browser's state; only the compact view, which has
   // no sidebar, shows them here (two readouts of the same thing disagreed now and then).
   const compact = useApp((s) => s.settings?.appearance.compactView ?? false);
-  const [finish, setFinish] = useState<"none" | "sleep" | "shutdown">("none");
+  const finish = useApp((s) => s.whenDone);
   useEffect(() => {
     let live = true;
-    const sync = () => void api.whenDone().then(x => { if (live) setFinish(x.type); }, () => {});
-    sync();
-    const timer = finish === "none" ? undefined : window.setInterval(sync, 1000);
-    return () => { live = false; window.clearInterval(timer); };
-  }, [finish]);
+    void api.whenDone().then((x) => {
+      if (live) useApp.setState({ whenDone: x.type });
+    }, () => {});
+    return () => { live = false; };
+  }, []);
   const [free, setFree] = useState<number | null>(null);
   const [next, setNext] = useState<[string, string | null][]>([]);
   const [integrationOk, setIntegrationOk] = useState<boolean | null>(null);
@@ -83,14 +83,34 @@ export function StatusBar() {
         </span>
       )}
       <span className="spacer" />
-      <button type="button" className="sb sb--btn" data-tip="Applies once on success. Pausing, removing or failing a download disarms it."
-        onClick={e => openMenuAt(e.currentTarget, (["none","sleep","shutdown"] as const).map(type => ({
-          label: {none:"Do nothing",sleep:"Sleep",shutdown:"Shut down"}[type],
-          checked: finish === type, disabled: type !== "none" && !c.active && !c.queued,
-          onSelect: () => void attempt(api.whenDone(type)).then(result => { if (result) setFinish(result.type); }),
-        })))}>
+      <button
+        type="button"
+        className={`sb sb--btn${finish !== "none" ? " ok" : ""}`}
+        aria-haspopup="menu"
+        data-tip={
+          finish === "none" && !c.active && !c.queued
+            ? t("Start or queue a download first. Applies once on success; pausing, removing or failing a download disarms it.")
+            : t("Applies once on success. Pausing, removing or failing a download disarms it.")
+        }
+        onClick={(e) => {
+          const idle = !c.active && !c.queued;
+          const entries: MenuEntry[] = [
+            ...(idle && finish === "none" ? [{ heading: t("Start or queue a download first") }] : []),
+            ...(["none", "sleep", "shutdown"] as const).map((type) => ({
+              label: { none: t("Do nothing"), sleep: t("Sleep"), shutdown: t("Shut down") }[type],
+              checked: finish === type,
+              disabled: type !== "none" && idle,
+              onSelect: () =>
+                void attempt(api.whenDone(type)).then((result) => {
+                  if (result) useApp.setState({ whenDone: result.type });
+                }),
+            })),
+          ];
+          openMenuAt(e.currentTarget, entries);
+        }}
+      >
         <Icon name={finish === "sleep" ? "sleep" : "power"} size={12} />
-        {finish === "none" ? "When done" : finish === "sleep" ? "Sleep when done" : "Shut down when done"}
+        {finish === "none" ? t("When done") : finish === "sleep" ? t("Sleep when done") : t("Shut down when done")}
       </button>
       {/* Quick proxy switch (#222), once a proxy has been set up in Settings › Proxy. */}
       {proxy && (proxy.address.trim() || proxy.mode === "none") && (
