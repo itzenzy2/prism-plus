@@ -182,6 +182,9 @@ function bucketLabel(group: MediaGroup): string {
     case 'subtitles':
       return 'Subtitles';
     default: {
+      if (group.primary.probedFormats?.length) {
+        return group.primary.probedFormats.some((f) => f.kind === 'video') ? 'Video' : 'Audio';
+      }
       try {
         const path = new URL(group.primary.url).pathname;
         const ext = path.split('.').pop()?.toUpperCase();

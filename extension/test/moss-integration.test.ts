@@ -32,6 +32,7 @@ vi.mock('../src/background/sniffer', () => ({
   getTabDetected: async () => [],
   refreshTabYouTube: async () => {},
   setTabYouTubeProbedFormats: async () => {},
+  upsertProbedSiteDetection: async () => {},
 }));
 
 const { fetchTextResource, fetchRangeResource } = await import('../src/background/probe-net');
@@ -313,6 +314,36 @@ video/1080.m3u8
     expect(nativeRequest.mock.calls[1]![0]).toMatchObject({
       type: 'video',
       pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      streams: [],
+    });
+  });
+
+  it('dispatches non-YouTube probedFormats popup selections via VideoRequest with formatId', async () => {
+    const vimeoDet: DetectedMedia = {
+      id: 'vm-1',
+      tabId: 1,
+      url: 'https://vimeo.com/112233',
+      kind: 'direct',
+      origin: 'native',
+      pageUrl: 'https://vimeo.com/112233',
+      pageTitle: 'Vimeo Demo',
+      host: 'vimeo.com',
+      title: 'Vimeo Demo',
+      probedFormats: [
+        { id: 'v1080p', label: '1080p · MP4', note: 'MP4 · ~45 MB', kind: 'video', height: 1080, size: 45_000_000 },
+      ],
+      supported: true,
+      discoveredAt: 1,
+      lastSeenAt: 1,
+    };
+    const [group] = groupDetections([vimeoDet]);
+    const opt = group!.options[0]!;
+    await downloadGroupOption(1, group!.pageUrl, opt, group!);
+    expect(nativeRequest.mock.calls[0]![0]).toMatchObject({
+      type: 'video',
+      pageUrl: 'https://vimeo.com/112233',
+      formatId: 'v1080p',
+      maxHeight: 1080,
       streams: [],
     });
   });

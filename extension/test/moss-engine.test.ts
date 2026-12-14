@@ -9,6 +9,7 @@ import {
   dashSegments,
   defaultOptionId,
   detectionId,
+  filenameFromContentDisposition,
   filterGroups,
   findMoovOffsets,
   formatBytes,
@@ -20,6 +21,8 @@ import {
   hlsSegmentFormat,
   isYouTubeMediaUrl,
   isYouTubeUrl,
+  looksLikeManifestUrl,
+  looksLikeMediaMagic,
   looseUrlKey,
   maxGroupHeight,
   mergeDetection,
@@ -939,5 +942,61 @@ describe('Classification, dedupe, grouping, noise & filtering', () => {
     expect(formatResolution(1080, 1920)).toBe('1080p');
     expect(formatResolution(3840, 2160)).toBe('4K');
     expect(formatResolution(undefined, undefined)).toBe('—');
+  });
+
+  it('detects extensionless manifest hints, Content-Disposition filenames, and container magic bytes', () => {
+    expect(looksLikeManifestUrl('https://cdn.example/api/hls/master?sig=abc')).toBe(true);
+    expect(looksLikeManifestUrl('https://cdn.example/stream/playlist?id=9')).toBe(true);
+    expect(looksLikeManifestUrl('https://cdn.example/static/playlist.js')).toBe(false);
+    expect(looksLikeManifestUrl('https://cdn.example/api/manifest.json')).toBe(false);
+
+    expect(filenameFromContentDisposition('attachment; filename="clip_1080p.mp4"')).toBe('clip_1080p.mp4');
+    expect(filenameFromContentDisposition("inline; filename*=UTF-8''live%20stream.m3u8")).toBe('live stream.m3u8');
+    expect(filenameFromContentDisposition('inline')).toBeUndefined();
+
+    const mp4Bytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+    const webmBytes = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42, 0xf7, 0x81]);
+    const htmlBytes = new TextEncoder().encode('<!doctype html><html></html>');
+    expect(looksLikeMediaMagic(mp4Bytes)).toBe('mp4');
+    expect(looksLikeMediaMagic(webmBytes)).toBe('webm');
+    expect(looksLikeMediaMagic(htmlBytes)).toBeNull();
+  });
+
+  it('builds exact options for non-YouTube probedFormats cards and keeps embedded YouTube alongside page videos', () => {
+    const vimeoProbed = media({
+      id: 'vimeo-1',
+      url: 'https://vimeo.com/123456789',
+      pageUrl: 'https://vimeo.com/123456789',
+      host: 'vimeo.com',
+      title: 'Short Film',
+      duration: 4, // short clip, but probedFormats must never be marked noisy
+      probedFormats: [
+        { id: 'v1080p', label: '1080p · MP4', note: 'MP4 · ~28 MB', kind: 'video', height: 1080, size: 28_000_000 },
+        { id: 'v720p', label: '720p · MP4', note: 'MP4 · ~14 MB', kind: 'video', height: 720, size: 14_000_000 },
+        { id: 'a-mp3', label: 'MP3 · audio only', note: 'MP3 · ~1.2 MB', kind: 'audio', size: 1_200_000 },
+      ],
+    });
+    const [vimeoGroup] = groupDetections([vimeoProbed]);
+    expect(vimeoGroup?.noisy).toBe(false);
+    expect(vimeoGroup?.options.map((o) => o.formatId)).toEqual(['v1080p', 'v720p', 'a-mp3']);
+
+    // Embedded YouTube on a third-party article must NOT wipe out the article's own MP4.
+    const embedGroups = groupDetections([
+      media({
+        id: 'yt-embed',
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        pageUrl: 'https://blog.example.com/article',
+        youtube: true,
+        embedded: true,
+        qualityHeights: [1080, 720],
+      }),
+      media({
+        id: 'article-mp4',
+        url: 'https://blog.example.com/demo.mp4',
+        pageUrl: 'https://blog.example.com/article',
+        size: 12_000_000,
+      }),
+    ]);
+    expect(embedGroups).toHaveLength(2);
   });
 });

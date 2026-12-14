@@ -5,6 +5,7 @@
  *   (toggled by `'prism:config'` from the isolated content script) — zero prototype patching when off.
  */
 import type { PageEvent } from '../shared/moss';
+import { walkShadowElements } from './dom-scan';
 
 const CHANNEL = 'prism-hooks-v1';
 const reported = new Set<string>();
@@ -35,13 +36,23 @@ function seen(key: string, ttlMs = 30_000): boolean {
   return false;
 }
 
+const MANIFEST_HINT_RE = /(?:^|[/.?&=_:-])(m3u8|mpd|hls|dash|master|playlist|manifest|chunklist|index\.txt)(?:$|[/.?&=_:-])/i;
+
 function looksInteresting(url: string, contentType?: string): boolean {
   if (!url || !/^https?:/i.test(url)) return false;
   if (/\.(js|mjs|css|json|png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)/i.test(url) && !contentType) {
     return false;
   }
   if (contentType && /mpegurl|dash\+xml|^(video|audio)\//i.test(contentType)) return true;
-  return /\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|mp3|m4a|aac|ogg|opus|wav|flac|vtt|srt)(\?|$)/i.test(url);
+  if (/\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|mp3|m4a|aac|ogg|opus|wav|flac|vtt|srt)(\?|$)/i.test(url)) return true;
+  // Catch extensionless HLS/DASH playlists served as text/plain, octet-stream, or XML.
+  if (
+    (!contentType || /^(?:text\/(?:plain|xml)|application\/(?:octet-stream|xml)|binary\/octet-stream)/i.test(contentType)) &&
+    MANIFEST_HINT_RE.test(url)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function absolute(url: string | null | undefined): string | undefined {
@@ -221,6 +232,7 @@ function reportMedia(element: HTMLMediaElement, force = false): void {
     post({
       kind: 'media',
       url,
+      mediaTag: element.tagName === 'AUDIO' ? 'audio' : 'video',
       width: video.videoWidth || undefined,
       height: video.videoHeight || undefined,
       duration: Number.isFinite(element.duration) && element.duration > 0 ? element.duration : undefined,
@@ -237,7 +249,7 @@ function reportMedia(element: HTMLMediaElement, force = false): void {
 
 function scanMedia(force = false): void {
   try {
-    document.querySelectorAll('video, audio').forEach((element) => {
+    walkShadowElements<HTMLMediaElement>(document, 'video, audio').forEach((element) => {
       if (element instanceof HTMLMediaElement) reportMedia(element, force);
     });
   } catch {

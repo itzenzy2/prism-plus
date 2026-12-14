@@ -28,11 +28,13 @@ vi.mock('../src/background/state', () => ({
   getState: async () => ({ settings }),
   getConnection: () => ({ state: 'connected' }),
 }));
+const upsertProbedSiteDetection = vi.fn(async (..._args: unknown[]) => {});
 vi.mock('../src/background/sniffer', () => ({
   getTabMedia: async () => media,
   getTabDetected: async () => detected,
   refreshTabYouTube: async () => {},
   setTabYouTubeProbedFormats: vi.fn(async () => {}),
+  upsertProbedSiteDetection,
 }));
 
 const { clearYouTubeProbeCache, videoOptions } = await import('../src/background/video');
@@ -48,6 +50,7 @@ beforeEach(() => {
   request.mockClear();
   sendMessage.mockClear();
   clearYouTubeProbeCache();
+  upsertProbedSiteDetection.mockClear();
   media = [];
   detected = [];
 });
@@ -196,5 +199,14 @@ video/1080.m3u8
       label: 'Subtitles · English',
       subtitleUrl: 'https://cdn.example.com/hls/subs/en.vtt',
     });
+  });
+
+  it('shares non-YouTube probeVideo formats into the tab popup via upsertProbedSiteDetection', async () => {
+    settings.videoSites = ['youtube.com', 'vimeo.com'];
+    const res = await ask('https://vimeo.com/987654321');
+    expect(res.source).toBe('probe');
+    expect(res.options).toHaveLength(2);
+    expect(upsertProbedSiteDetection).toHaveBeenCalledTimes(1);
+    expect(upsertProbedSiteDetection.mock.calls[0]?.[1]).toBe('https://vimeo.com/987654321');
   });
 });

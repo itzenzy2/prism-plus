@@ -12,7 +12,7 @@ import type {
   MediaKind,
   MediaOption,
 } from './types';
-import { YOUTUBE_UNKNOWN_HEIGHT_CEILING, youtubeQualityLadder } from './youtube';
+import { YOUTUBE_UNKNOWN_HEIGHT_CEILING, isYouTubeUrl, youtubeQualityLadder } from './youtube';
 
 /* ---------------------------- Classification ---------------------------- */
 
@@ -128,6 +128,71 @@ export function isInterestingRequest(url: string, contentType?: string | null): 
   if (!isHttpsUrl(url)) return false;
   const c = classifyUrl(url, contentType);
   return Boolean(c.kind) || c.isSegment;
+}
+
+const MANIFEST_HINT_RE = /(?:^|[/.?&=_:-])(m3u8|mpd|hls|dash|master|playlist|manifest|chunklist|index\.txt)(?:$|[/.?&=_:-])/i;
+const NON_MANIFEST_EXT_RE = /\.(?:js|mjs|css|html?|json|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|wasm|pdf|zip|rar|7z|gz|tar|exe|msi|dmg)(?:$|[?#])/i;
+
+/**
+ * Heuristic for extensionless URLs that often serve HLS/DASH playlists as
+ * `text/plain`, `application/octet-stream`, or `application/xml` (e.g.
+ * `/api/hls/master?sig=...` or `/stream/playlist`). Caller must still verify
+ * `#EXTM3U` or `<MPD` magic in the response body before creating a card.
+ */
+export function looksLikeManifestUrl(url: string): boolean {
+  if (!isHttpsUrl(url)) return false;
+  if (NON_MANIFEST_EXT_RE.test(url)) return false;
+  try {
+    const u = new URL(url);
+    return MANIFEST_HINT_RE.test(`${u.pathname}${u.search}`);
+  } catch {
+    return false;
+  }
+}
+
+/** Extract a filename from an HTTP `Content-Disposition` header, if present. */
+export function filenameFromContentDisposition(headerValue?: string | null): string | undefined {
+  if (!headerValue) return undefined;
+  const extMatch = /filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)/i.exec(headerValue);
+  if (extMatch?.[1]) {
+    const raw = extMatch[1].trim().replace(/^["']|["']$/g, '');
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  }
+  const plainMatch = /filename\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\r\n]+))/i.exec(headerValue);
+  const name = plainMatch?.[1] ?? plainMatch?.[2] ?? plainMatch?.[3];
+  return name ? name.trim() : undefined;
+}
+
+/**
+ * Inspect the leading bytes of an ambiguous `application/octet-stream` response
+ * (e.g. an extensionless `206 Partial Content` media stream) to confirm a real
+ * video/audio container before listing it as downloadable media.
+ */
+export function looksLikeMediaMagic(bytes: Uint8Array): 'mp4' | 'webm' | 'ogg' | 'flv' | 'avi' | 'mp3' | 'ts' | null {
+  if (bytes.length < 12) return null;
+  // ISO BMFF / MP4 / M4V / M4A / MOV: `ftyp`, `moov`, `mdat`, `styp`, `wide`, `free` at bytes 4..8
+  const box = String.fromCharCode(bytes[4]!, bytes[5]!, bytes[6]!, bytes[7]!);
+  if (box === 'ftyp' || box === 'moov' || box === 'mdat' || box === 'styp' || box === 'wide') return 'mp4';
+  // EBML / WebM / Matroska: 1A 45 DF A3
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return 'webm';
+  // Ogg: `OggS`
+  if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) return 'ogg';
+  // FLV: `FLV\x01`
+  if (bytes[0] === 0x46 && bytes[1] === 0x4c && bytes[2] === 0x56 && bytes[3] === 0x01) return 'flv';
+  // RIFF AVI / WAVE (exclude WEBP)
+  if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46) {
+    const form = String.fromCharCode(bytes[8]!, bytes[9]!, bytes[10]!, bytes[11]!);
+    if (form === 'AVI ' || form === 'WAVE') return 'avi';
+  }
+  // ID3 MP3 or ADTS/MP3 frame sync
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) return 'mp3';
+  // MPEG-TS sync byte 0x47 every 188 bytes
+  if (bytes.length >= 377 && bytes[0] === 0x47 && bytes[188] === 0x47 && bytes[376] === 0x47) return 'ts';
+  return null;
 }
 
 const URL_QUALITY_RE = /(?:^|[._\-/])(2160|1440|1080|720|480|360|240)(?:p|[._\-/]|$)/;
@@ -305,6 +370,7 @@ function durationBucket(duration: number | undefined): string | null {
 }
 
 function directGroupKey(detection: DetectedMedia): string {
+  if (detection.probedFormats?.length) return `probed:${looseUrlKey(detection.url)}`;
   const title = normalizeTitle(detection.title);
   const base = directBaseKey(detection.url);
   if (!title || !base) return `solo:${detection.id}`;
@@ -345,6 +411,7 @@ export function groupIsNoise(detections: DetectedMedia[]): boolean {
   if (scorable.some((detection) => detection.ambientLoop)) return true;
   const direct = scorable.filter((detection) => detection.kind !== 'blob');
   if (!direct.length) return false;
+  if (direct.some((detection) => detection.youtube || detection.probedFormats?.length)) return false;
   if (direct.every((detection) => detection.isLive)) return false;
   const size = direct.reduce((max, item) => Math.max(max, item.size ?? 0), 0);
   const duration = direct.reduce((max, item) => Math.max(max, item.duration ?? 0), 0);
@@ -496,31 +563,38 @@ function directOptions(detection: DetectedMedia): MediaOption[] {
   ];
 }
 
+function probedFormatOptions(detection: DetectedMedia): MediaOption[] {
+  const probed = detection.probedFormats ?? [];
+  if (!probed.length) return [];
+  const rendered = detection.height && detection.height > 0 ? detection.height : undefined;
+  const videos = probed.filter((f) => f.kind === 'video');
+  const targetH = rendered ?? YOUTUBE_UNKNOWN_HEIGHT_CEILING;
+  const defaultVideo =
+    videos.find((f) => f.height && f.height <= targetH && !f.hdr) ?? videos[0];
+  return probed.map((f) => ({
+    id: `ytp:${detection.id}:${f.id}`,
+    role: f.kind === 'audio' ? 'audio' : 'video',
+    detectionId: detection.id,
+    label: f.label,
+    detail: f.note,
+    formatId: f.id,
+    height: f.height,
+    fps: f.fps,
+    hdr: f.hdr,
+    codecs: f.codecs,
+    size: f.size,
+    estimatedSize: f.estimatedSize ?? true,
+    url: detection.url,
+    isDefault: defaultVideo ? f.id === defaultVideo.id : false,
+  }));
+}
+
 function youtubeOptions(detection: DetectedMedia): MediaOption[] {
   const rendered = detection.height && detection.height > 0 ? detection.height : undefined;
 
   // 1) Exact Prism `probeVideo` formats (warm from `yt-dlp -J`): exact IDs, labels, codecs & sizes.
   if (detection.probedFormats?.length) {
-    const videos = detection.probedFormats.filter((f) => f.kind === 'video');
-    const targetH = rendered ?? YOUTUBE_UNKNOWN_HEIGHT_CEILING;
-    const defaultVideo =
-      videos.find((f) => f.height && f.height <= targetH && !f.hdr) ?? videos[0];
-    return detection.probedFormats.map((f) => ({
-      id: `ytp:${detection.id}:${f.id}`,
-      role: f.kind === 'audio' ? 'audio' : 'video',
-      detectionId: detection.id,
-      label: f.label,
-      detail: f.note,
-      formatId: f.id,
-      height: f.height,
-      fps: f.fps,
-      hdr: f.hdr,
-      codecs: f.codecs,
-      size: f.size,
-      estimatedSize: f.estimatedSize ?? true,
-      url: detection.url,
-      isDefault: defaultVideo ? f.id === defaultVideo.id : false,
-    }));
+    return probedFormatOptions(detection);
   }
 
   // 2) Instant 0 ms formats from `#movie_player.getPlayerResponse()` (real sizes, codecs, fps, HDR).
@@ -738,13 +812,15 @@ export function groupDetections(detections: DetectedMedia[]): MediaGroup[] {
     groups.push(buildGroup(key, bucket, items, options));
   }
   for (const [key, items] of directGroups) {
-    items.sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || b.lastSeenAt - a.lastSeenAt);
+    items.sort((a, b) => (b.probedFormats?.length ?? 0) - (a.probedFormats?.length ?? 0) || (b.height ?? 0) - (a.height ?? 0) || b.lastSeenAt - a.lastSeenAt);
     const primaryDetection = items[0];
     if (!primaryDetection) continue;
     const options = primaryDetection.youtube
       ? youtubeOptions(primaryDetection)
-      : items.flatMap(directOptions);
-    if (!primaryDetection.youtube) {
+      : primaryDetection.probedFormats?.length
+        ? probedFormatOptions(primaryDetection)
+        : items.flatMap(directOptions);
+    if (!primaryDetection.youtube && !primaryDetection.probedFormats?.length) {
       options.sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.size ?? 0) - (a.size ?? 0));
     }
     const group = buildGroup(key, 'direct', items, options);
@@ -772,8 +848,9 @@ export function groupDetections(detections: DetectedMedia[]): MediaGroup[] {
   }
 
   // YouTube watch pages show exactly one card for the video being watched.
+  // Keep non-YouTube detections visible when a third-party article merely embeds a YouTube iframe.
   const youtubeCards = groups.filter((group) => group.detections.some((d) => d.youtube));
-  if (youtubeCards.length > 0) {
+  if (youtubeCards.length > 0 && youtubeCards.some((g) => !g.primary.embedded)) {
     return youtubeCards.sort((a, b) => b.primary.lastSeenAt - a.primary.lastSeenAt);
   }
 

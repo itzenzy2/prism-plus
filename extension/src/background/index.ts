@@ -8,7 +8,7 @@ import { streamRowCount, visibleMedia } from '../shared/media';
 import type { ActionResult, InternalMessage, PopupGroupsState, PopupState } from '../shared/messages';
 import { type PageEvent, type PageMeta, isYouTubeUrl, youtubeVideoId } from '../shared/moss';
 import { PROTOCOL_VERSION } from '../shared/protocol';
-import { isExcluded } from '../shared/rules';
+import { isExcluded, isVideoSite } from '../shared/rules';
 import { normalizeSettings } from '../shared/settings';
 import { reflectConnection, setTabCount } from './badge';
 import { bypass, initChromiumCapture, initFirefoxCapture, lastCapture } from './capture';
@@ -22,6 +22,7 @@ import { isAllowedSender } from './sender';
 import {
   clearTab,
   getTabDetected,
+  getTabEmbedUrls,
   getTabGroups,
   getTabMedia,
   getTabPageMeta,
@@ -33,7 +34,15 @@ import {
   visibleBadgeCount,
 } from './sniffer';
 import { applyAppSettings, getConnection, getState, markConnected, markFailure, onConnectionChange, updateState } from './state';
-import { downloadGroupOption, downloadMedia, downloadPageWithPrism, sendVideo, videoOptions, warmYouTubeProbe } from './video';
+import {
+  downloadGroupOption,
+  downloadMedia,
+  downloadPageWithPrism,
+  sendVideo,
+  videoOptions,
+  warmSiteVideoProbe,
+  warmYouTubeProbe,
+} from './video';
 
 export { isAllowedSender };
 
@@ -67,7 +76,7 @@ async function setHiddenGroups(tabId: number, ids: string[]): Promise<void> {
   }
 }
 
-const HOOK_KINDS = new Set(['media', 'manifest', 'fetch', 'xhr', 'mse']);
+const HOOK_KINDS = new Set(['media', 'manifest', 'fetch', 'xhr', 'mse', 'embed']);
 
 function sanitizePageEvent(raw: unknown): PageEvent | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -81,6 +90,8 @@ function sanitizePageEvent(raw: unknown): PageEvent | null {
     kind: e.kind as PageEvent['kind'],
     url,
     contentType: typeof e.contentType === 'string' ? e.contentType.slice(0, 200) : undefined,
+    mediaTag: e.mediaTag === 'video' || e.mediaTag === 'audio' ? e.mediaTag : undefined,
+    title: typeof e.title === 'string' ? e.title.slice(0, 500) : undefined,
     width: num(e.width),
     height: num(e.height),
     duration: num(e.duration),
@@ -278,10 +289,20 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
     case 'popupGroups': {
       const tabId = await resolveTargetTabId(msg.tabId);
       const [state, tab, hiddenIds] = await Promise.all([getState(), tabInfo(tabId), getHiddenGroups(tabId)]);
-      if (tabId >= 0 && tab?.url && isYouTubeUrl(tab.url) && youtubeVideoId(tab.url)) {
-        // Warm Prism's `state.video_probes` in the background so clicking any quality opens VideoWindow instantly.
-        void warmYouTubeProbe(tab.url, tab);
-        await refreshTabYouTube(tabId, tab.url, true);
+      if (tabId >= 0 && tab?.url) {
+        if (isYouTubeUrl(tab.url) && youtubeVideoId(tab.url)) {
+          // Warm Prism's `state.video_probes` in the background so clicking any quality opens VideoWindow instantly.
+          void warmYouTubeProbe(tab.url, tab);
+          await refreshTabYouTube(tabId, tab.url, true);
+        } else if (isVideoSite(tab.url, state.settings.videoSites)) {
+          // Lazily warm `probeVideo` on ANY configured video site (Vimeo, TikTok, Twitch, X, Reddit, etc.)
+          // so the popup catches every site & format the floating video button catches.
+          void warmSiteVideoProbe(tab.url, tab);
+        }
+        // Also warm any embedded video-site iframes (e.g. YouTube/Vimeo embeds on third-party articles).
+        for (const embedUrl of getTabEmbedUrls(tabId)) {
+          void warmSiteVideoProbe(embedUrl, tab);
+        }
       }
       const groups = tabId >= 0 ? await getTabGroups(tabId) : [];
       const pageMeta = tabId >= 0 ? getTabPageMeta(tabId) : undefined;
@@ -357,7 +378,15 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
     case 'rescanTab': {
       const tabId = await resolveTargetTabId(msg.tabId);
       if (tabId < 0) return { ok: false, error: 'no active tab' } satisfies ActionResult;
-      api.tabs.sendMessage(tabId, { kind: 'rescanMedia' }).catch(() => {});
+      const [state, tab] = await Promise.all([getState(), tabInfo(tabId)]);
+      // Await the content script's DOM/Shadow-DOM/metadata scan so newly found media lands before popup refetches.
+      const scanReply = (await api.tabs
+        .sendMessage(tabId, { kind: 'rescanMedia' })
+        .catch(() => undefined)) as { events?: unknown[] } | undefined;
+      if (Array.isArray(scanReply?.events) && scanReply.events.length) {
+        const sanitized = scanReply.events.map(sanitizePageEvent).filter((e): e is PageEvent => Boolean(e));
+        await Promise.all(sanitized.map((ev) => handlePageEvent(tabId, ev, tab?.url)));
+      }
       if (api.scripting?.executeScript) {
         await api.scripting
           .executeScript({
@@ -367,10 +396,16 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
           })
           .catch(() => {});
       }
-      const tab = await tabInfo(tabId);
-      if (tab?.url && isYouTubeUrl(tab.url) && youtubeVideoId(tab.url)) {
-        void warmYouTubeProbe(tab.url, tab);
-        await refreshTabYouTube(tabId, tab.url, true);
+      if (tab?.url) {
+        if (isYouTubeUrl(tab.url) && youtubeVideoId(tab.url)) {
+          void warmYouTubeProbe(tab.url, tab);
+          await refreshTabYouTube(tabId, tab.url, true);
+        } else if (isVideoSite(tab.url, state.settings.videoSites)) {
+          void warmSiteVideoProbe(tab.url, tab);
+        }
+        for (const embedUrl of getTabEmbedUrls(tabId)) {
+          void warmSiteVideoProbe(embedUrl, tab);
+        }
       }
       return { ok: true } satisfies ActionResult;
     }

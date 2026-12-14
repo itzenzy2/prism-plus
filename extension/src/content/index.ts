@@ -4,6 +4,7 @@ import type { PageEvent, PageMeta } from '../shared/moss';
 import { isExcluded } from '../shared/rules';
 import { STATE_KEY, type StoredState, normalizeState } from '../shared/settings';
 import { initBypass, setBypassKey } from './bypass';
+import { extractMediaSources, extractStructuredPageMedia, walkShadowElements } from './dom-scan';
 import { VideoButton } from './video-button';
 
 declare global {
@@ -13,7 +14,8 @@ declare global {
 }
 
 const HOOK_CHANNEL = 'prism-hooks-v1';
-const HOOK_KINDS = new Set(['media', 'manifest', 'fetch', 'xhr', 'mse']);
+const HOOK_KINDS = new Set(['media', 'manifest', 'fetch', 'xhr', 'mse', 'embed']);
+const sentEventKeys = new Set<string>();
 
 function resolveUrl(url: string | null | undefined): string | undefined {
   if (!url) return undefined;
@@ -47,6 +49,8 @@ function sanitizeEvent(raw: unknown): PageEvent | null {
     kind: event.kind as PageEvent['kind'],
     url,
     contentType: typeof event.contentType === 'string' ? event.contentType.slice(0, 200) : undefined,
+    mediaTag: event.mediaTag === 'video' || event.mediaTag === 'audio' ? event.mediaTag : undefined,
+    title: typeof event.title === 'string' ? event.title.slice(0, 500) : undefined,
     width: asNumber(event.width),
     height: asNumber(event.height),
     duration: asNumber(event.duration),
@@ -108,42 +112,66 @@ function broadcastHookConfig(extensive: boolean): void {
   }
 }
 
-function reportMediaElement(el: HTMLMediaElement): void {
+function buildMediaEvents(el: HTMLMediaElement): PageEvent[] {
+  const sources = extractMediaSources(el, location.href);
+  if (!sources.length) return [];
+  const isVideo = el.tagName === 'VIDEO';
+  const video = isVideo ? (el as HTMLVideoElement) : null;
+  const width = video?.videoWidth || undefined;
+  const height = video?.videoHeight || undefined;
+  const duration = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined;
+  const poster = video?.poster ? video.poster.slice(0, 30_000) : undefined;
+  return sources.map((s) => ({
+    kind: 'media' as const,
+    url: s.url,
+    ...(s.contentType ? { contentType: s.contentType } : {}),
+    mediaTag: isVideo ? ('video' as const) : ('audio' as const),
+    width,
+    height,
+    duration,
+    poster,
+    isBlob: s.url.startsWith('blob:'),
+    muted: el.muted,
+    loop: el.loop,
+    autoplay: el.autoplay,
+    frameUrl: location.href,
+  }));
+}
+
+function emitEventOnce(ev: PageEvent, force = false): void {
+  const key = `${ev.kind}|${ev.url ?? ''}|${ev.width ?? 0}x${ev.height ?? 0}|${Math.round(ev.duration ?? 0)}`;
+  if (!force && sentEventKeys.has(key)) return;
+  if (sentEventKeys.size > 400) sentEventKeys.clear();
+  sentEventKeys.add(key);
+  sendBg({ kind: 'pageEvent', event: ev, pageUrl: location.href });
+}
+
+function reportMediaElement(el: HTMLMediaElement, force = false): PageEvent[] {
   try {
-    const src = el.currentSrc || el.src || el.querySelector('source')?.src || '';
-    if (!src) return;
-    const isVideo = el.tagName === 'VIDEO';
-    const video = isVideo ? (el as HTMLVideoElement) : null;
-    sendBg({
-      kind: 'pageEvent',
-      event: {
-        kind: 'media',
-        url: src.slice(0, 30_000),
-        width: video?.videoWidth || undefined,
-        height: video?.videoHeight || undefined,
-        duration: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined,
-        poster: video?.poster ? video.poster.slice(0, 30_000) : undefined,
-        isBlob: src.startsWith('blob:'),
-        muted: el.muted,
-        loop: el.loop,
-        autoplay: el.autoplay,
-        frameUrl: location.href,
-      },
-      pageUrl: location.href,
-    });
+    const events = buildMediaEvents(el);
+    for (const ev of events) emitEventOnce(ev, force);
+    return events;
   } catch {
-    /* ignore */
+    return [];
   }
 }
 
-function scanPassiveMedia(): void {
+function scanPassiveMedia(force = false): PageEvent[] {
+  const collected: PageEvent[] = [];
   try {
-    document.querySelectorAll('video, audio').forEach((el) => {
-      if (el instanceof HTMLMediaElement) reportMediaElement(el);
-    });
+    for (const el of walkShadowElements<HTMLMediaElement>(document, 'video, audio')) {
+      if (el instanceof HTMLMediaElement) {
+        collected.push(...reportMediaElement(el, force));
+      }
+    }
+    for (const ev of extractStructuredPageMedia(document, location.href)) {
+      emitEventOnce(ev, force);
+      collected.push(ev);
+    }
   } catch {
     /* ignore */
   }
+  return collected;
 }
 
 function installBridge(): void {
@@ -163,19 +191,29 @@ function installBridge(): void {
   };
   document.addEventListener('loadedmetadata', onMediaEvent, true);
   document.addEventListener('play', onMediaEvent, true);
+  document.addEventListener('canplay', onMediaEvent, true);
 
-  window.addEventListener('popstate', scheduleMeta);
-  document.addEventListener('yt-navigate-finish', scheduleMeta);
+  const onNav = () => {
+    sentEventKeys.clear();
+    scheduleMeta();
+    setTimeout(() => scanPassiveMedia(), 800);
+  };
+  window.addEventListener('popstate', onNav);
+  document.addEventListener('yt-navigate-finish', onNav);
   const nav = (window as unknown as { navigation?: EventTarget }).navigation;
-  nav?.addEventListener('navigatesuccess', scheduleMeta);
+  nav?.addEventListener('navigatesuccess', onNav);
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', sendMeta, { once: true });
-  } else {
+  const onReady = () => {
     sendMeta();
+    scanPassiveMedia();
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', onReady, { once: true });
+  } else {
+    onReady();
   }
-  setTimeout(sendMeta, 1500);
-  setTimeout(sendMeta, 4000);
+  setTimeout(onReady, 1200);
+  setTimeout(onReady, 3500);
 }
 
 if (!window.__prismContentLoaded) {
@@ -214,9 +252,9 @@ if (!window.__prismContentLoaded) {
       return false;
     }
     if (msg?.kind === 'rescanMedia') {
-      scanPassiveMedia();
+      const events = scanPassiveMedia(true);
       sendMeta();
-      sendResponse({ ok: true });
+      sendResponse({ ok: true, events });
       return false;
     }
     if (msg?.kind === 'videoOptionsReady' && msg.pageUrl) {

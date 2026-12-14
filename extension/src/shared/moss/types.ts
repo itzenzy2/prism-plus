@@ -203,6 +203,8 @@ export interface DetectedMedia {
   ambientLoop?: boolean;
   /** The single card representing the YouTube video currently being watched. */
   youtube?: boolean;
+  /** True when discovered inside an embedded iframe on a non-YouTube host page. */
+  embedded?: boolean;
   isLive?: boolean;
   drm?: boolean;
   drmReason?: string;
@@ -277,9 +279,11 @@ export interface MediaGroup {
 /* ----------------------------- Page Events ----------------------------- */
 
 export interface PageEvent {
-  kind: 'media' | 'manifest' | 'fetch' | 'xhr' | 'mse';
+  kind: 'media' | 'manifest' | 'fetch' | 'xhr' | 'mse' | 'embed';
   url?: string;
   contentType?: string;
+  mediaTag?: 'video' | 'audio';
+  title?: string;
   width?: number;
   height?: number;
   duration?: number;

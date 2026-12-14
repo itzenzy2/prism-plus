@@ -19,7 +19,13 @@ import { isExcluded, isVideoSite, locksAccount } from '../shared/rules';
 import { variantOptions } from '../shared/variants';
 import { actionTimeout, cookieHeaderFor, tabInfo, userAgent } from './context';
 import { native } from './native';
-import { getTabDetected, getTabMedia, refreshTabYouTube, setTabYouTubeProbedFormats } from './sniffer';
+import {
+  getTabDetected,
+  getTabMedia,
+  refreshTabYouTube,
+  setTabYouTubeProbedFormats,
+  upsertProbedSiteDetection,
+} from './sniffer';
 import { getConnection, getState } from './state';
 
 export function streamOf(m: MediaItem): VideoStream {
@@ -126,21 +132,23 @@ function setCachedYouTubeProbe(canonical: string, entry: CachedYouTubeProbe): vo
 }
 
 /**
- * Warms Prism Plus's `state.video_probes` cache in the background for a YouTube video
- * (deduplicated per canonical URL, 10-minute TTL) so:
- *  1) `VideoWindow` opens instantaneously with zero loading spinner on click.
- *  2) The floating button and popup automatically upgrade with exact `yt-dlp` formats & sizes.
+ * Warms Prism Plus's `state.video_probes` cache in the background for ANY supported `videoSites` page
+ * (YouTube, Vimeo, TikTok, Twitch, X/Twitter, Reddit, Dailymotion, Bilibili, Rumble, Kick, SoundCloud, etc.),
+ * deduplicated per canonical URL with a 10-minute TTL, and shares exact formats with BOTH the popup and floating button.
  */
-export async function warmYouTubeProbe(
+export async function warmSiteVideoProbe(
   pageUrl: string,
   tab: chrome.tabs.Tab | undefined,
 ): Promise<CachedYouTubeProbe | null> {
+  if (!pageUrl || !/^https?:/i.test(pageUrl)) return null;
   const ytId = youtubeVideoId(pageUrl);
-  const canonical = canonicalYouTubeUrl(pageUrl);
-  if (!ytId || !canonical) return null;
+  const canonical = ytId ? (canonicalYouTubeUrl(pageUrl) ?? pageUrl) : pageUrl.split('#')[0]!;
 
   const st = await getState();
   if (isExcluded([pageUrl, canonical, tab?.url], st.settings.excludedSites)) return null;
+  if (!ytId && !isVideoSite(canonical, st.settings.videoSites)) return null;
+  // Never probe account-locking sites (Instagram/Hotstar) automatically in the background.
+  if (!ytId && locksAccount(canonical, tab?.url)) return null;
 
   const conn = getConnection();
   if (conn.state === 'host_missing' || conn.state === 'app_down') return null;
@@ -148,7 +156,11 @@ export async function warmYouTubeProbe(
   const hit = getFreshYouTubeProbe(canonical);
   if (hit) {
     if (tab?.id !== undefined && tab.id >= 0) {
-      void setTabYouTubeProbedFormats(tab.id, ytId, hit.formats, hit.title);
+      if (ytId) {
+        void setTabYouTubeProbedFormats(tab.id, ytId, hit.formats, hit.title);
+      } else if (typeof upsertProbedSiteDetection === 'function') {
+        void upsertProbedSiteDetection(tab.id, canonical, hit.formats, { title: hit.title });
+      }
     }
     return hit;
   }
@@ -184,7 +196,15 @@ export async function warmYouTubeProbe(
         };
         setCachedYouTubeProbe(canonical, entry);
         if (tab?.id !== undefined && tab.id >= 0) {
-          await setTabYouTubeProbedFormats(tab.id, ytId, formats, reply.title);
+          if (ytId) {
+            await setTabYouTubeProbedFormats(tab.id, ytId, formats, reply.title);
+          } else if (typeof upsertProbedSiteDetection === 'function') {
+            await upsertProbedSiteDetection(tab.id, canonical, formats, {
+              title: reply.title,
+              thumbnail: reply.thumbnail,
+              duration: reply.duration,
+            });
+          }
           api.tabs.sendMessage(tab.id, { kind: 'videoOptionsReady', pageUrl: canonical }).catch(() => {});
         }
         return entry;
@@ -197,6 +217,14 @@ export async function warmYouTubeProbe(
     ytProbeInFlight.set(canonical, inFlight);
   }
   return inFlight;
+}
+
+export async function warmYouTubeProbe(
+  pageUrl: string,
+  tab: chrome.tabs.Tab | undefined,
+): Promise<CachedYouTubeProbe | null> {
+  if (!youtubeVideoId(pageUrl)) return null;
+  return warmSiteVideoProbe(pageUrl, tab);
 }
 
 /** Clears cached YouTube probe results (used by tests or tab clears). */
@@ -545,19 +573,44 @@ export async function videoOptions(
 
     // Feeds and profiles of sites that read single posts only (LinkedIn, Instagram) are refused by
     // the app at once (`not_a_video_page`), without running yt-dlp.
+    const cacheKey = pageUrl.split('#')[0]!;
+    const warmSite = getFreshYouTubeProbe(cacheKey);
+    if (warmSite?.options.length) {
+      if (tab?.id !== undefined && tab.id >= 0 && typeof upsertProbedSiteDetection === 'function') {
+        void upsertProbedSiteDetection(tab.id, cacheKey, warmSite.formats, { title: warmSite.title });
+      }
+      return { source: 'probe', pageUrl, ...(warmSite.title ? { title: warmSite.title } : {}), options: warmSite.options };
+    }
     try {
       const reply = await native.request(
         { type: 'probeVideo', pageUrl, cookies: await cookieHeaderFor(pageUrl, !!tab?.incognito), userAgent: userAgent() },
         { timeoutMs: 60_000 },
       );
-      const options: VideoOption[] = (reply.formats ?? []).map((f) => ({
+      const rawFormats = reply.formats ?? [];
+      const options: VideoOption[] = rawFormats.map((f) => ({
         id: `fmt:${f.id}`,
         label: f.label,
         group: f.kind === 'audio' ? 'audio' : 'video',
         formatId: f.id,
         ...(f.note ? { detail: f.note } : {}),
       }));
-      if (options.length) return { source: 'probe', pageUrl, ...(reply.title ? { title: reply.title } : {}), options };
+      if (options.length) {
+        const formats = rawFormats.map(toProbedFormat);
+        setCachedYouTubeProbe(cacheKey, {
+          at: Date.now(),
+          ...(reply.title ? { title: reply.title } : {}),
+          formats,
+          options,
+        });
+        if (tab?.id !== undefined && tab.id >= 0 && typeof upsertProbedSiteDetection === 'function') {
+          void upsertProbedSiteDetection(tab.id, cacheKey, formats, {
+            title: reply.title,
+            thumbnail: reply.thumbnail,
+            duration: reply.duration,
+          });
+        }
+        return { source: 'probe', pageUrl, ...(reply.title ? { title: reply.title } : {}), options };
+      }
       notice = t('videoNoFormats');
     } catch (e) {
       notice = noticeFor(e as NativeError);
@@ -677,9 +730,11 @@ export async function downloadGroupOption(
     throw new Error(t('videoSiteExcluded'));
   }
 
-  // 1) YouTube
-  if (group.primary.youtube) {
-    const canonical = canonicalYouTubeUrl(pageUrl) ?? pageUrl;
+  // 1) YouTube & any Prism `probeVideo`-resolved site formats (Vimeo, TikTok, X, Reddit, Dailymotion, etc.)
+  if (group.primary.youtube || (group.primary.probedFormats?.length && option.formatId)) {
+    const rawTarget = group.primary.youtube
+      ? (canonicalYouTubeUrl(group.primary.url) ?? canonicalYouTubeUrl(pageUrl) ?? pageUrl)
+      : (group.primary.url || pageUrl);
     const audioOnly = overrides?.audioOnly ?? option.role === 'audio';
     const formatId = audioOnly
       ? (option.formatId && option.formatId.startsWith('a-') ? option.formatId : 'a-m4a')
@@ -689,12 +744,12 @@ export async function downloadGroupOption(
       : (option.label ?? (option.height ? `${option.height}p` : 'Best'));
     const msg: VideoRequest = {
       type: 'video',
-      pageUrl: canonical,
+      pageUrl: rawTarget,
       title,
       formatId,
       formatLabel,
       streams: [],
-      cookies: await cookieHeaderFor(canonical, incognito),
+      cookies: await cookieHeaderFor(rawTarget, incognito),
       userAgent: userAgent(),
       incognito,
       ...(option.height && !audioOnly ? { maxHeight: option.height } : {}),

@@ -12,6 +12,7 @@ import type { ActionResult, VideoOption, VideoOptionsResult } from '../shared/me
 import { formatDuration, youtubeVideoId } from '../shared/moss';
 import type { VideoButtonStyle } from '../shared/protocol';
 import { FullscreenState } from './fullscreen';
+import { walkShadowElements } from './dom-scan';
 import { VIDEO_BUTTON_CSS } from './styles';
 
 const MIN_W = 200;
@@ -299,7 +300,7 @@ export class VideoButton {
   }
 
   private scan(root: ParentNode): void {
-    root.querySelectorAll('video').forEach((v) => {
+    walkShadowElements<HTMLVideoElement>(root, 'video').forEach((v) => {
       if (this.videos.has(v)) return;
       this.videos.add(v);
       this.io?.observe(v);
