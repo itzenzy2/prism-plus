@@ -7,6 +7,7 @@ import { api } from '../shared/api';
 
 const RULE_BASE = 4000;
 let nextRuleId = RULE_BASE;
+let staleClearDone: Promise<void> | null = null;
 
 export interface HeaderRuleOptions {
   referer?: string;
@@ -26,6 +27,7 @@ function sanitizeHosts(hosts?: string[]): string[] | undefined {
 export async function addHeaderRule(options: HeaderRuleOptions): Promise<number | null> {
   const dnr = api?.declarativeNetRequest;
   if (!dnr?.updateSessionRules) return null;
+  if (staleClearDone) await staleClearDone;
 
   const referer = options.referer?.trim();
   let origin: string | undefined;
@@ -94,14 +96,18 @@ export async function withSessionHeaders<T>(options: HeaderRuleOptions, fn: () =
 }
 
 /** Remove session rules left behind by a previous service-worker run. */
-export async function clearStaleRules(): Promise<void> {
+export function clearStaleRules(): Promise<void> {
   const dnr = api?.declarativeNetRequest;
-  if (!dnr?.getSessionRules || !dnr?.updateSessionRules) return;
-  try {
-    const rules = await dnr.getSessionRules();
-    const ids = rules.map((r) => r.id).filter((id) => id >= RULE_BASE);
-    if (ids.length) await dnr.updateSessionRules({ removeRuleIds: ids });
-  } catch {
-    /* ignore */
-  }
+  if (!dnr?.getSessionRules || !dnr?.updateSessionRules) return Promise.resolve();
+  const task = (async () => {
+    try {
+      const rules = await dnr.getSessionRules();
+      const ids = rules.map((r) => r.id).filter((id) => id >= RULE_BASE);
+      if (ids.length) await dnr.updateSessionRules({ removeRuleIds: ids });
+    } catch {
+      /* ignore */
+    }
+  })();
+  staleClearDone = task;
+  return task;
 }

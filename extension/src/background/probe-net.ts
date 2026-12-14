@@ -129,6 +129,20 @@ export async function fetchTextResource(
   });
 }
 
+function safeFetchHeaders(headers?: Record<string, string>): Record<string, string> {
+  if (!headers) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (!v) continue;
+    const lower = k.toLowerCase();
+    if (lower === 'referer' || lower === 'origin' || lower === 'host' || lower === 'cookie' || lower === 'range') {
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
 /**
  * Fetch a byte window (max 512 KiB) at the start or tail (`tailBytes`) of a media file.
  * Tail windows use `Range: bytes=-N` to reach the `moov` atom of non-faststart MP4s.
@@ -155,6 +169,7 @@ export async function fetchRangeResource(
             redirect: 'follow',
             signal: timer.signal,
             headers: {
+              ...safeFetchHeaders(options.headers),
               Range: tailBytes ? `bytes=-${maxBytes}` : `bytes=0-${maxBytes - 1}`,
               Accept: '*/*',
             },

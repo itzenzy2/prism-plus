@@ -28,7 +28,6 @@ const common = {
   options_ui: { page: 'options.html', open_in_tab: true },
   host_permissions: ['<all_urls>'],
   content_scripts: [
-    { matches: ['<all_urls>'], js: ['hooks.js'], run_at: 'document_start', all_frames: true, world: 'MAIN' },
     { matches: ['<all_urls>'], js: ['content.js'], run_at: 'document_start', all_frames: true },
   ],
 };

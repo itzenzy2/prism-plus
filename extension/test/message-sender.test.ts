@@ -18,7 +18,9 @@ describe('isAllowedSender', () => {
       'setExtensiveDetection',
       'setCompactPopup',
       'rescanTab',
+      'downloadPageWithPrism',
       'hideGroup',
+      'unhideGroup',
       'unhideAllGroups',
       'refreshStatus',
       'downloadMedia',
@@ -35,7 +37,7 @@ describe('isAllowedSender', () => {
   });
 
   it('allows content-script messages from own extension tabs but rejects foreign extension ids', () => {
-    for (const kind of ['bypass', 'videoOptions', 'videoDownload', 'pageEvent', 'pageMeta'] as const) {
+    for (const kind of ['bypass', 'warmYouTubeProbe', 'videoOptions', 'videoDownload', 'pageEvent', 'pageMeta'] as const) {
       expect(isAllowedSender(kind, tabSender, ownId, extBase)).toBe(true);
       expect(isAllowedSender(kind, { ...tabSender, id: 'other-ext' }, ownId, extBase)).toBe(false);
     }

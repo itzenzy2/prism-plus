@@ -255,33 +255,13 @@ function installMediaHooks(): void {
   document.addEventListener('durationchange', handler, true);
   document.addEventListener('play', handler, true);
 
-  let scanTimer = 0;
-  const scheduleScan = () => {
-    if (scanTimer) return;
-    scanTimer = window.setTimeout(() => {
-      scanTimer = 0;
-      scanMedia();
-    }, 400);
-  };
-
-  const observeRoot = () => {
-    try {
-      if (!document.documentElement) return;
-      const observer = new MutationObserver(scheduleScan);
-      observer.observe(document.documentElement, { childList: true, subtree: true });
-    } catch {
-      /* ignore */
-    }
-  };
-  if (document.documentElement) observeRoot();
-  else document.addEventListener('DOMContentLoaded', observeRoot, { once: true });
-
-  scanMedia();
-  setTimeout(scanMedia, 1000);
-  setTimeout(scanMedia, 3000);
-  setTimeout(scanMedia, 8000);
-  setTimeout(scanMedia, 15_000);
-  setTimeout(scanMedia, 30_000);
+  // One-shot initial scans (no subtree MutationObserver to keep CPU near zero).
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => scanMedia(), { once: true });
+  } else {
+    scanMedia();
+  }
+  setTimeout(scanMedia, 1500);
 }
 
 function parseConfigDetail(detail: unknown): { extensive?: boolean } {
@@ -300,6 +280,9 @@ function install(): void {
   installed = true;
   window.__prismHooksInstalled = true;
   try {
+    // Dynamically registered only when Extensive detection is enabled — enable network hooks immediately
+    // at document_start with zero startup race.
+    if (window.__prismExtensive === undefined) window.__prismExtensive = true;
     window.addEventListener('prism:rescan', () => scanMedia(true));
     window.addEventListener('prism:config', (e) => {
       const cfg = parseConfigDetail((e as CustomEvent).detail);

@@ -905,13 +905,17 @@ impl Core {
     /// when the window was opened from it (age-restricted and members' videos), otherwise none
     /// (yt-dlp still reads the "Cookies from browser" setting itself).
     pub async fn probe_video_for_window(&self, page_url: &str) -> Result<serde_json::Value> {
+        let canonical = jobs::canonical_probe_key(page_url);
         let browser = self
             .0
             .state
             .lock()
             .videos
             .values()
-            .find(|v| v.page_url == page_url && v.browser.is_some())
+            .find(|v| {
+                (v.page_url == page_url || jobs::canonical_probe_key(&v.page_url) == canonical)
+                    && v.browser.is_some()
+            })
             .and_then(|v| v.browser.clone());
         let ctx = match browser {
             Some(b) => prism_video::RequestContext {
@@ -1877,6 +1881,7 @@ impl Core {
                         .and_then(|choices| jobs::pick_choice(&choices, Some(&hint), &settings))
                         .and_then(|c| serde_json::to_value(c).ok())
                         .unwrap_or(hint);
+                    let has_cached = cached.is_some();
                     let info = cached.unwrap_or_default();
                     let title = s("title")
                         .or_else(|| info.get("title").and_then(|v| v.as_str()).map(String::from));
@@ -1891,9 +1896,12 @@ impl Core {
                     // the qualities show at once (the menu's probe is kept). It brings the tab's
                     // session along for its probe and the download.
                     if settings.general.show_capture_dialog {
-                        let preselected = format_id.or_else(|| {
-                            choice.get("id").and_then(|v| v.as_str()).map(String::from)
-                        });
+                        let resolved_id = has_cached
+                            .then(|| choice.get("id").and_then(|v| v.as_str()).map(String::from))
+                            .flatten();
+                        let preselected = resolved_id
+                            .or(format_id)
+                            .or_else(|| choice.get("id").and_then(|v| v.as_str()).map(String::from));
                         let v = self.open_video_with(
                             page_url,
                             title,

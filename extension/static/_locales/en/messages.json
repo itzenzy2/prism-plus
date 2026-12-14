@@ -371,5 +371,23 @@
   },
   "quality": {
     "message": "Quality"
+  },
+  "extensiveDetection": {
+    "message": "Extensive media detection"
+  },
+  "extensiveDetectionHint": {
+    "message": "Intercept deep fetch, XHR, and MediaSource streams in the page’s main world."
+  },
+  "compactPopup": {
+    "message": "Compact popup layout"
+  },
+  "compactPopupHint": {
+    "message": "Use tighter spacing and smaller thumbnails in the popup media list."
+  },
+  "videoMinDurationSecs": {
+    "message": "Minimum video duration (seconds)"
+  },
+  "videoMinDurationSecsHint": {
+    "message": "Shorter videos will not show the floating page button. 0 = no limit."
   }
 }

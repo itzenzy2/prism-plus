@@ -30,9 +30,10 @@ import {
   initSniffer,
   onTabMediaChanged,
   refreshTabYouTube,
+  visibleBadgeCount,
 } from './sniffer';
 import { applyAppSettings, getConnection, getState, markConnected, markFailure, onConnectionChange, updateState } from './state';
-import { downloadGroupOption, downloadMedia, sendVideo, videoOptions } from './video';
+import { downloadGroupOption, downloadMedia, downloadPageWithPrism, sendVideo, videoOptions, warmYouTubeProbe } from './video';
 
 export { isAllowedSender };
 
@@ -155,13 +156,62 @@ function helloQuietly(): void {
   hello().catch((e: NativeError) => console.debug('[prism] hello failed:', e.code, e.message));
 }
 
+const EXTENSIVE_HOOK_ID = 'prism-extensive-hooks';
+
+/**
+ * Registers or unregisters the MAIN-world `hooks.js` content script dynamically.
+ * When Extensive detection is OFF (default), zero MAIN-world code runs on any page.
+ * When ON, `hooks.js` runs synchronously at `document_start` with zero startup race.
+ */
+async function syncExtensiveHooksScript(enabled?: boolean): Promise<void> {
+  const scripting = api.scripting;
+  if (!scripting?.registerContentScripts || !scripting?.unregisterContentScripts) return;
+  const want = typeof enabled === 'boolean' ? enabled : Boolean((await getState()).extensiveDetection);
+  try {
+    const existing = scripting.getRegisteredContentScripts
+      ? await scripting.getRegisteredContentScripts({ ids: [EXTENSIVE_HOOK_ID] })
+      : [];
+    if (want) {
+      if (!existing.length) {
+        await scripting.registerContentScripts([
+          {
+            id: EXTENSIVE_HOOK_ID,
+            matches: ['<all_urls>'],
+            js: ['hooks.js'],
+            runAt: 'document_start',
+            allFrames: true,
+            world: 'MAIN' as chrome.scripting.ExecutionWorld,
+            persistAcrossSessions: true,
+          },
+        ]);
+      }
+    } else if (existing.length) {
+      await scripting.unregisterContentScripts({ ids: [EXTENSIVE_HOOK_ID] });
+    }
+  } catch {
+    /* older browser or restricted scripting API */
+  }
+}
+
+async function syncTabBadge(tabId: number): Promise<void> {
+  if (tabId < 0) return;
+  const [groups, hiddenIds] = await Promise.all([getTabGroups(tabId), getHiddenGroups(tabId)]);
+  if (groups.length) {
+    setTabCount(tabId, visibleBadgeCount(groups, hiddenIds));
+    return;
+  }
+  setTabCount(tabId, streamRowCount(await getTabMedia(tabId)));
+}
+
 api.runtime.onInstalled.addListener(() => {
   void clearStaleRules();
+  void syncExtensiveHooksScript();
   void createMenus();
   helloQuietly();
 });
 api.runtime.onStartup.addListener(() => {
   void clearStaleRules();
+  void syncExtensiveHooksScript();
   void createMenus();
   helloQuietly();
 });
@@ -169,8 +219,9 @@ api.alarms?.create('prism-watchdog', { periodInMinutes: 1 });
 api.alarms?.onAlarm.addListener((a) => {
   if (a.name === 'prism-watchdog') helloQuietly();
 });
-// Worker (re)start: clear stale DNR session rules and open the native port so the first capture is warm.
+// Worker (re)start: clear stale DNR session rules, align hooks script, and open the native port.
 void clearStaleRules();
+void syncExtensiveHooksScript();
 helloQuietly();
 
 // ---- internal messages ------------------------------------------------------------
@@ -205,11 +256,19 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
       if (meta) await handlePageMeta(tabId, meta, sender.frameId === 0, sender.url);
       return { ok: true };
     }
+    case 'warmYouTubeProbe':
+      void warmYouTubeProbe(msg.pageUrl, sender.tab);
+      return { ok: true };
     case 'videoOptions':
       return videoOptions(msg, sender.tab);
     case 'videoDownload':
       await sendVideo(msg.pageUrl, msg.title, msg.option, sender.tab);
       return { ok: true } satisfies ActionResult;
+    case 'downloadPageWithPrism': {
+      const tabId = await resolveTargetTabId(msg.tabId ?? sender.tab?.id);
+      await downloadPageWithPrism(tabId, msg.pageUrl, msg.title);
+      return { ok: true } satisfies ActionResult;
+    }
     case 'popupState': {
       const [state, media, tab] = await Promise.all([getState(), getTabMedia(msg.tabId), tabInfo(msg.tabId)]);
       const visible = visibleMedia(media);
@@ -220,6 +279,8 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
       const tabId = await resolveTargetTabId(msg.tabId);
       const [state, tab, hiddenIds] = await Promise.all([getState(), tabInfo(tabId), getHiddenGroups(tabId)]);
       if (tabId >= 0 && tab?.url && isYouTubeUrl(tab.url) && youtubeVideoId(tab.url)) {
+        // Warm Prism's `state.video_probes` in the background so clicking any quality opens VideoWindow instantly.
+        void warmYouTubeProbe(tab.url, tab);
         await refreshTabYouTube(tabId, tab.url, true);
       }
       const groups = tabId >= 0 ? await getTabGroups(tabId) : [];
@@ -228,7 +289,9 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
       const pageTitle = pageMeta?.title || tab?.title || '';
       const siteExcluded = isExcluded([tabUrl], state.settings.excludedSites);
       const connection = getConnection();
-      if (tabId >= 0) setTabCount(tabId, Math.max(streamRowCount(await getTabMedia(tabId)), groups.length));
+      if (tabId >= 0) {
+        setTabCount(tabId, groups.length ? visibleBadgeCount(groups, hiddenIds) : streamRowCount(await getTabMedia(tabId)));
+      }
       return {
         groups,
         hiddenIds,
@@ -270,8 +333,18 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
     case 'setExtensiveDetection': {
       const enabled = Boolean(msg.enabled);
       await updateState({ extensiveDetection: enabled });
+      await syncExtensiveHooksScript(enabled);
       const targetTabId = await resolveTargetTabId(msg.tabId);
       if (targetTabId >= 0) {
+        if (enabled && api.scripting?.executeScript) {
+          await api.scripting
+            .executeScript({
+              target: { tabId: targetTabId, allFrames: true },
+              world: 'MAIN' as chrome.scripting.ExecutionWorld,
+              files: ['hooks.js'],
+            })
+            .catch(() => {});
+        }
         api.tabs.sendMessage(targetTabId, { kind: 'setExtensive', extensive: enabled }).catch(() => {});
       }
       return { ok: true, extensiveDetection: enabled };
@@ -284,6 +357,7 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
     case 'rescanTab': {
       const tabId = await resolveTargetTabId(msg.tabId);
       if (tabId < 0) return { ok: false, error: 'no active tab' } satisfies ActionResult;
+      api.tabs.sendMessage(tabId, { kind: 'rescanMedia' }).catch(() => {});
       if (api.scripting?.executeScript) {
         await api.scripting
           .executeScript({
@@ -295,6 +369,7 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
       }
       const tab = await tabInfo(tabId);
       if (tab?.url && isYouTubeUrl(tab.url) && youtubeVideoId(tab.url)) {
+        void warmYouTubeProbe(tab.url, tab);
         await refreshTabYouTube(tabId, tab.url, true);
       }
       return { ok: true } satisfies ActionResult;
@@ -303,10 +378,19 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
       const cur = await getHiddenGroups(msg.tabId);
       const next = cur.includes(msg.groupId) ? cur : [...cur, msg.groupId];
       await setHiddenGroups(msg.tabId, next);
+      await syncTabBadge(msg.tabId);
+      return { ok: true, hiddenIds: next };
+    }
+    case 'unhideGroup': {
+      const cur = await getHiddenGroups(msg.tabId);
+      const next = cur.filter((id) => id !== msg.groupId);
+      await setHiddenGroups(msg.tabId, next);
+      await syncTabBadge(msg.tabId);
       return { ok: true, hiddenIds: next };
     }
     case 'unhideAllGroups':
       await setHiddenGroups(msg.tabId, []);
+      await syncTabBadge(msg.tabId);
       return { ok: true, hiddenIds: [] };
     case 'refreshStatus':
       try {

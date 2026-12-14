@@ -1,7 +1,7 @@
 import type { InternalMessage } from '../shared/messages';
 
 /** What the content scripts in web pages send (bypass key, video button, and page hooks). */
-const CONTENT_KINDS = new Set<InternalMessage['kind']>(['bypass', 'videoOptions', 'videoDownload', 'pageEvent', 'pageMeta']);
+const CONTENT_KINDS = new Set<InternalMessage['kind']>(['bypass', 'warmYouTubeProbe', 'videoOptions', 'videoDownload', 'pageEvent', 'pageMeta']);
 
 /**
  * Whether a `runtime.onMessage` caller may ask for `kind`. Only this extension; and anything beyond

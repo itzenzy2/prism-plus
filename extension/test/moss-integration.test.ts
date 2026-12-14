@@ -1,5 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DetectedMedia, MediaGroup, MediaOption } from '../src/shared/moss';
+import {
+  groupDetections,
+  parseDashManifest,
+  parseHlsMaster,
+  type DetectedMedia,
+  type MediaGroup,
+  type MediaOption,
+} from '../src/shared/moss';
 
 const nativeRequest = vi.fn(async (_msg: unknown, _opts?: unknown) => ({ ok: true, accepted: true }));
 const downloadsDownload = vi.fn(async () => 1);
@@ -24,11 +31,12 @@ vi.mock('../src/background/sniffer', () => ({
   getTabMedia: async () => [],
   getTabDetected: async () => [],
   refreshTabYouTube: async () => {},
+  setTabYouTubeProbedFormats: async () => {},
 }));
 
 const { fetchTextResource, fetchRangeResource } = await import('../src/background/probe-net');
 const { withSessionHeaders, clearStaleRules } = await import('../src/background/dnr');
-const { downloadGroupOption, sendVideo } = await import('../src/background/video');
+const { downloadGroupOption, downloadPageWithPrism, sendVideo } = await import('../src/background/video');
 
 beforeEach(() => {
   nativeRequest.mockReset();
@@ -82,6 +90,7 @@ describe('downloadGroupOption & sendVideo extensions', () => {
     host: 'youtube.com',
     isLive: false,
     drm: false,
+    supported: true,
     hasVideo: true,
     hasAudio: true,
     noisy: false,
@@ -160,6 +169,147 @@ describe('downloadGroupOption & sendVideo extensions', () => {
       portrait: false,
       audioOnly: false,
       subtitleUrl: 'https://cdn.example.com/en.vtt',
+    });
+  });
+
+  it('sends raw MPD variantIndex (1 for 1080p, not sorted 0) for ascending DASH manifest', async () => {
+    const ascendingMpd = `<MPD type="static" mediaPresentationDuration="PT20S">
+      <Period>
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1" duration="5" media="$RepresentationID$/$Number$.m4s"/>
+          <Representation id="v360" bandwidth="800000" width="640" height="360"/>
+          <Representation id="v1080" bandwidth="4000000" width="1920" height="1080"/>
+        </AdaptationSet>
+        <AdaptationSet contentType="audio" mimeType="audio/mp4" lang="en">
+          <SegmentTemplate timescale="1" duration="5" media="a/$Number$.m4s"/>
+          <Representation id="a128" bandwidth="128000" codecs="mp4a.40.2"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>`;
+    const mpdUrl = 'https://cdn.example.com/manifest.mpd';
+    const dash = parseDashManifest(ascendingMpd, mpdUrl);
+    const detection: DetectedMedia = {
+      id: 'dash-asc',
+      tabId: 1,
+      url: mpdUrl,
+      kind: 'dash',
+      origin: 'network',
+      pageUrl: 'https://example.com/watch',
+      pageTitle: 'DASH Watch',
+      host: 'example.com',
+      title: 'DASH Video',
+      dash,
+      supported: true,
+      discoveredAt: 1,
+      lastSeenAt: 1,
+    };
+    const [group] = groupDetections([detection]);
+    const opt1080 = group!.options.find((o) => o.role === 'video' && o.height === 1080)!;
+    expect(opt1080.variantIndex).toBe(1);
+
+    await downloadGroupOption(1, group!.pageUrl, opt1080, group!);
+    expect(nativeRequest.mock.calls[0]![0]).toMatchObject({
+      type: 'video',
+      streams: [
+        expect.objectContaining({
+          url: mpdUrl,
+          kind: 'dash',
+          variantIndex: 1,
+        }),
+      ],
+      maxHeight: 1080,
+    });
+  });
+
+  it('sends raw master playlist variantIndex on HLS master with separate audio', async () => {
+    const masterUrl = 'https://cdn.example.com/hls/master.m3u8';
+    const master = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="audio/en.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO="aud"
+video/360.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,AUDIO="aud"
+video/720.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,AUDIO="aud"
+video/1080.m3u8
+`;
+    const hls = parseHlsMaster(master, masterUrl);
+    const detection: DetectedMedia = {
+      id: 'hls-sep',
+      tabId: 1,
+      url: masterUrl,
+      kind: 'hls',
+      origin: 'network',
+      pageUrl: 'https://example.com/watch',
+      pageTitle: 'HLS Watch',
+      host: 'example.com',
+      title: 'HLS Video',
+      hls,
+      supported: true,
+      discoveredAt: 1,
+      lastSeenAt: 1,
+    };
+    const [group] = groupDetections([detection]);
+    const opt1080 = group!.options.find((o) => o.role === 'video' && o.height === 1080)!;
+    expect(opt1080.variantIndex).toBe(2);
+
+    await downloadGroupOption(1, group!.pageUrl, opt1080, group!);
+    expect(nativeRequest.mock.calls[0]![0]).toMatchObject({
+      type: 'video',
+      streams: [
+        expect.objectContaining({
+          url: masterUrl,
+          kind: 'hls',
+          variantIndex: 2,
+        }),
+      ],
+      maxHeight: 1080,
+    });
+  });
+
+  it('rejects unsupported blob MSE groups instead of sending blob: URLs to native host', async () => {
+    const blobDetection: DetectedMedia = {
+      id: 'blob1',
+      tabId: 1,
+      url: 'blob:prism-mse:https://example.com/1',
+      kind: 'blob',
+      origin: 'page',
+      pageUrl: 'https://example.com/watch',
+      pageTitle: 'Blob Watch',
+      host: 'example.com',
+      title: 'MSE Stream',
+      supported: false,
+      unsupportedReason: 'MSE stream cannot be downloaded directly',
+      discoveredAt: 1,
+      lastSeenAt: 1,
+    };
+    const [blobGroup] = groupDetections([blobDetection]);
+    expect(blobGroup?.supported).toBe(false);
+    await expect(
+      downloadGroupOption(1, blobGroup!.pageUrl, {
+        id: 'b:1',
+        role: 'video',
+        detectionId: 'blob1',
+        url: 'blob:prism-mse:https://example.com/1',
+      }, blobGroup!),
+    ).rejects.toThrow(/MSE stream cannot be downloaded directly/i);
+    expect(nativeRequest).not.toHaveBeenCalled();
+  });
+
+  it('downloadPageWithPrism sends { type: "video", pageUrl, streams: [] }', async () => {
+    await downloadPageWithPrism(1, 'https://vimeo.com/123456', 'Vimeo Clip');
+    expect(nativeRequest.mock.calls[0]![0]).toMatchObject({
+      type: 'video',
+      pageUrl: 'https://vimeo.com/123456',
+      title: 'Vimeo Clip',
+      streams: [],
+      cookies: 'sid=v1',
+    });
+
+    await downloadPageWithPrism(1, 'https://youtu.be/dQw4w9WgXcQ?t=5', 'YT Clip');
+    expect(nativeRequest.mock.calls[1]![0]).toMatchObject({
+      type: 'video',
+      pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      streams: [],
     });
   });
 });

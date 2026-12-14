@@ -183,7 +183,39 @@ export default function VideoWindow({ id }: { id: string }) {
           const pref = settings?.video.preferredHeight ?? 1080;
           const pick = p.choices.find((x) => x.kind === "video" && (x.height ?? 0) <= pref) ?? p.choices[0];
           // A quality or audio format picked in the browser's menu comes picked here.
-          const pre = c.preselected ? p.choices.find((x) => x.id === c.preselected) : undefined;
+          // Match exact choice id first, then fall back to height/short-side or audio-format
+          // matching so instant hints like `v1080p` preselect `v1080p60` or portrait `v1920p`.
+          const pre = (() => {
+            const want = c.preselected;
+            if (!want) return undefined;
+            const exact = p.choices.find((x) => x.id === want);
+            if (exact) return exact;
+            if (want.startsWith("a-")) {
+              const fmt = want.slice(2).toLowerCase();
+              return (
+                p.choices.find((x) => x.kind === "audio" && x.audioFormat?.toLowerCase() === fmt) ??
+                p.choices.find((x) => x.kind === "audio")
+              );
+            }
+            if (want === "best" || want === "vbest") {
+              return p.choices.find((x) => x.kind === "video" && !x.hdr) ?? p.choices.find((x) => x.kind === "video");
+            }
+            const m = /^v(\d+)p(?:(\d+))?(-hdr)?$/i.exec(want);
+            if (m) {
+              const target = Number(m[1]);
+              const wantHdr = Boolean(m[3]);
+              const videos = p.choices.filter((x) => x.kind === "video");
+              const shortSide = (x: VideoChoice) =>
+                x.width && x.height ? Math.min(x.width, x.height) : (x.height ?? 0);
+              return (
+                videos.find((x) => (x.height === target || shortSide(x) === target) && Boolean(x.hdr) === wantHdr) ??
+                videos.find((x) => x.height === target || shortSide(x) === target) ??
+                videos.find((x) => (x.height ?? 0) > 0 && Math.min(x.height ?? 0, shortSide(x) || (x.height ?? 0)) <= target && Boolean(x.hdr) === wantHdr) ??
+                videos.find((x) => (x.height ?? 0) > 0 && (x.height ?? 0) <= target)
+              );
+            }
+            return undefined;
+          })();
           if (pre?.kind === "audio") {
             setFormat("audio");
             setAudioId(pre.id);

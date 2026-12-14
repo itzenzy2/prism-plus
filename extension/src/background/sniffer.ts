@@ -24,6 +24,8 @@ import {
   type MediaGroup,
   type PageEvent,
   type PageMeta,
+  type ProbedVideoFormat,
+  type YouTubeQualityReadResult,
   classifyUrl,
   detectionId,
   extensionOf,
@@ -81,6 +83,7 @@ export interface TabPageMeta {
 }
 
 const tabMeta = new Map<number, TabPageMeta>();
+const tabFrameOrigins = new Map<number, Set<string>>();
 const originOwners = new Map<string, { tabId: number; at: number }>();
 const recent = new Map<string, number>();
 const manifestPrefixes = new Map<number, Array<{ prefix: string; id: string }>>();
@@ -116,10 +119,20 @@ function notify(tabId: number): void {
   }
 }
 
+/** Visible downloadable item count shown on the toolbar badge (matches popup main list). */
+export function visibleBadgeCount(groups: MediaGroup[], hiddenIds: readonly string[] = []): number {
+  const hidden = new Set(hiddenIds);
+  return groups.filter((g) => g.supported && !g.noisy && !hidden.has(g.id)).length;
+}
+
 function updateBadge(tabId: number): void {
-  const mediaCount = streamRowCount(tabs.get(tabId) ?? []);
-  const detectedCount = groupDetections(detectedTabs.get(tabId) ?? []).length;
-  setTabCount(tabId, Math.max(mediaCount, detectedCount));
+  const detected = detectedTabs.get(tabId) ?? [];
+  const groups = groupDetections(detected);
+  if (groups.length) {
+    setTabCount(tabId, visibleBadgeCount(groups));
+    return;
+  }
+  setTabCount(tabId, streamRowCount(tabs.get(tabId) ?? []));
 }
 
 function withDetectedLock<T>(tabId: number, fn: () => Promise<T>): Promise<T> {
@@ -191,14 +204,29 @@ async function resolveRequestTabId(details: {
   documentUrl?: string;
 }): Promise<number | null> {
   if (details.tabId >= 0) {
-    noteRequestOrigin(originOf(details.documentUrl ?? details.initiator) ?? originOf(details.url), details.tabId);
+    const reqOrigin = originOf(details.documentUrl ?? details.initiator) ?? originOf(details.url);
+    noteRequestOrigin(reqOrigin, details.tabId);
+    if (reqOrigin) {
+      let set = tabFrameOrigins.get(details.tabId);
+      if (!set) {
+        set = new Set();
+        tabFrameOrigins.set(details.tabId, set);
+      }
+      if (set.size < 24) set.add(reqOrigin);
+    }
     return details.tabId;
   }
   const origin = originOf(details.initiator) ?? originOf(details.documentUrl) ?? originOf(details.url);
-  const mapped = origin ? originOwners.get(origin) : undefined;
+  if (!origin) return null;
+  const mapped = originOwners.get(origin);
   if (!mapped || Date.now() - mapped.at > ORIGIN_TTL_MS) return null;
+  // Fast in-memory check first (handles cross-origin iframes and avoids `tabs.get` on every segment).
+  const knownFrameOrigins = tabFrameOrigins.get(mapped.tabId);
+  if (knownFrameOrigins?.has(origin)) return mapped.tabId;
+  const cachedOrigin = originOf(tabMeta.get(mapped.tabId)?.url);
+  if (cachedOrigin === origin) return mapped.tabId;
   const liveTab = await tabInfo(mapped.tabId);
-  const liveOrigin = originOf(liveTab?.url ?? tabMeta.get(mapped.tabId)?.url);
+  const liveOrigin = originOf(liveTab?.url);
   if (!liveOrigin || liveOrigin !== origin) return null;
   return mapped.tabId;
 }
@@ -727,42 +755,60 @@ async function processDirect(
   if (seen(`direct:${tabId}:${url}`, 30_000)) return;
 
   const classification = classifyUrl(url, contentTypeHint);
-  const referer = headers?.Referer || meta.url || undefined;
-  const fetched = await fetchRangeResource(url, { referer, maxBytes: 512 * 1024, headers });
-  const contentType = fetched.contentType ?? contentTypeHint;
+  const kind = classification.kind ?? 'direct';
   const ext = extensionOf(url);
+  const isMp4 = ext === 'mp4' || ext === 'm4v' || ext === 'mov' || /mp4|quicktime/i.test(contentTypeHint ?? '');
+  const isWebm = ext === 'webm' || /webm/i.test(contentTypeHint ?? '');
+
+  // Skip Range probes for subtitles, audio, and non-MP4/WebM files when size is already known from headers.
+  if (kind === 'subtitles' || kind === 'audio' || (!isMp4 && !isWebm && sizeHint !== undefined)) {
+    const detection = baseDetection(tabId, meta, kind, url, 'network', headers);
+    detection.contentType = contentTypeHint;
+    detection.size = sizeHint;
+    detection.height = heightFromUrl(url);
+    detection.hasAudio = kind === 'audio' ? true : undefined;
+    detection.supported = true;
+    detection.probeState = 'done';
+    detection.title = meta.title || decodeURIComponent(ext ? `${url.split('/').pop() ?? ''}` : 'Media');
+    await addOrMergeDetected(tabId, detection);
+    return;
+  }
+
+  const referer = headers?.Referer || meta.url || undefined;
+  const headBytes = 128 * 1024;
+  const fetched = await fetchRangeResource(url, { referer, maxBytes: headBytes, headers });
+  const contentType = fetched.contentType ?? contentTypeHint;
   let contentKind = classification.kind;
   if (!contentKind) contentKind = classifyUrl(url, contentType).kind;
 
-  const isMp4 = ext === 'mp4' || ext === 'm4v' || ext === 'mov' || /mp4|quicktime/i.test(contentType ?? '');
-  let mp4Meta = fetched.bytes.length > 0 && isMp4 ? parseMp4Metadata(fetched.bytes) : null;
+  const isMp4Fetched = isMp4 || /mp4|quicktime/i.test(contentType ?? '');
+  let mp4Meta = fetched.bytes.length > 0 && isMp4Fetched ? parseMp4Metadata(fetched.bytes) : null;
   const webmDuration =
-    fetched.bytes.length > 0 && (ext === 'webm' || /webm/i.test(contentType ?? ''))
+    fetched.bytes.length > 0 && (isWebm || /webm/i.test(contentType ?? ''))
       ? parseWebmDuration(fetched.bytes)
       : undefined;
 
-  if (fetched.bytes.length > 0 && isMp4 && !mp4Meta?.width) {
-    const headBytes = 512 * 1024;
+  if (fetched.bytes.length > 0 && isMp4Fetched && !mp4Meta?.width) {
     const wholeFileKnown = fetched.totalSize !== undefined && fetched.totalSize <= headBytes;
     if (fetched.ok && !wholeFileKnown) {
-      const tail = await fetchRangeResource(url, { referer, tailBytes: 512 * 1024, headers });
+      const tail = await fetchRangeResource(url, { referer, tailBytes: 256 * 1024, headers });
       if (tail.bytes.length > 0) mp4Meta = parseMp4Tail(tail.bytes) ?? mp4Meta;
     }
   }
 
-  const kind = contentKind ?? 'direct';
-  const detection = baseDetection(tabId, meta, kind, url, 'network', headers);
+  const finalKind = contentKind ?? 'direct';
+  const detection = baseDetection(tabId, meta, finalKind, url, 'network', headers);
   detection.contentType = contentType;
   detection.size = fetched.totalSize ?? sizeHint;
   detection.probeState = fetched.ok ? 'done' : 'failed';
   detection.width = mp4Meta?.width;
   detection.height = mp4Meta?.height ?? heightFromUrl(url);
   detection.duration = mp4Meta?.durationSec ?? webmDuration;
-  detection.hasAudio = mp4Meta?.hasAudio ?? (kind === 'audio' ? true : undefined);
+  detection.hasAudio = mp4Meta?.hasAudio ?? (finalKind === 'audio' ? true : undefined);
   detection.codecs = mp4Meta?.videoCodec ?? mp4Meta?.audioCodec;
   detection.error = fetched.ok ? undefined : fetched.error;
   detection.title = meta.title || decodeURIComponent(ext ? `${url.split('/').pop() ?? ''}` : 'Media');
-  if (kind === 'subtitles') {
+  if (finalKind === 'subtitles') {
     detection.supported = true;
     detection.probeState = 'done';
   }
@@ -779,10 +825,10 @@ async function processMse(tabId: number, mime: string): Promise<void> {
   detection.title = meta.title || 'MediaSource stream';
   detection.codecs = mime;
   detection.contentType = mime;
-  detection.supported = true;
+  detection.supported = false;
   detection.probeState = 'done';
   detection.unsupportedReason =
-    'MediaSource/blob stream. Prism captures the underlying manifest and segments from the network; use the streams above or extensive detection.';
+    'MediaSource/blob stream. Use the detected manifest above or Download page with Prism.';
   detection.error = existing ? undefined : `MSE stream (${label}) — no manifest seen yet`;
   await addOrMergeDetected(tabId, detection);
 }
@@ -872,7 +918,8 @@ async function upsertYouTubeDetection(
       const measured = event.width && event.height ? Math.min(event.width, event.height) : event.height;
       const portrait = event.width && event.height ? event.width < event.height : undefined;
       const title = youtubeTitle(meta.title) ?? (meta.title || 'YouTube video');
-      const thumbnail = meta.poster ?? youtubeThumbnail(pageUrl);
+      // Always prefer deterministic per-videoId thumbnail on YouTube: `<meta og:image>` stays stale on SPA nav.
+      const thumbnail = youtubeThumbnail(pageUrl) ?? meta.poster;
 
       if (existing) {
         let changed = !existing.youtube;
@@ -953,7 +1000,7 @@ export async function refreshTabYouTube(
   if (now - (youtubeReadAt.get(tabId) ?? 0) < (force ? 1_500 : 5_000)) return;
   youtubeReadAt.set(tabId, now);
 
-  let result: { heights?: number[]; height?: number; portrait?: boolean } | undefined;
+  let result: YouTubeQualityReadResult | undefined;
   try {
     if (api.scripting?.executeScript) {
       const [injected] = await api.scripting.executeScript({
@@ -962,15 +1009,17 @@ export async function refreshTabYouTube(
         func: readYouTubeQualities,
         args: [videoId],
       });
-      result = injected?.result as typeof result;
+      result = injected?.result as YouTubeQualityReadResult | undefined;
     }
   } catch {
     /* tab gone or scripting blocked */
   }
 
   const heights = result?.heights;
+  const formats = result?.formats;
+  const audio = result?.audio;
   const rendered = result?.height;
-  if (!heights?.length) {
+  if (!heights?.length && !formats?.length) {
     const attempt = (youtubeRetries.get(tabId) ?? 0) + 1;
     youtubeRetries.set(tabId, attempt);
     if (attempt <= 3) {
@@ -1010,6 +1059,22 @@ export async function refreshTabYouTube(
           changed = true;
         }
       }
+      if (formats?.length && JSON.stringify(formats) !== JSON.stringify(item.youtubeFormats ?? [])) {
+        item.youtubeFormats = formats;
+        changed = true;
+      }
+      if (audio && JSON.stringify(audio) !== JSON.stringify(item.youtubeAudio ?? null)) {
+        item.youtubeAudio = audio;
+        changed = true;
+      }
+      if (result?.duration && item.duration !== result.duration) {
+        item.duration = result.duration;
+        changed = true;
+      }
+      if (result?.title && item.title !== result.title) {
+        item.title = result.title;
+        changed = true;
+      }
       if (rendered && (!item.height || rendered > item.height)) {
         item.height = rendered;
         changed = true;
@@ -1020,6 +1085,28 @@ export async function refreshTabYouTube(
       }
       item.lastSeenAt = Date.now();
       return changed;
+    },
+    { notifyChange: true },
+  );
+}
+
+/** Upgrades a tab's YouTube card with exact formats returned by Prism Plus `probeVideo` (`yt-dlp -J`). */
+export async function setTabYouTubeProbedFormats(
+  tabId: number,
+  videoId: string,
+  formats: ProbedVideoFormat[],
+  title?: string,
+): Promise<void> {
+  if (tabId < 0 || !formats.length) return;
+  await updateDetected(
+    tabId,
+    (list) => {
+      const item = list.find((entry) => entry.youtube && youtubeVideoId(entry.url) === videoId);
+      if (!item) return false;
+      item.probedFormats = formats;
+      if (title && title.trim()) item.title = title.trim();
+      item.lastSeenAt = Date.now();
+      return true;
     },
     { notifyChange: true },
   );
@@ -1108,15 +1195,16 @@ export async function handlePageMeta(
   if (!pageUrl || !isHttpsUrl(pageUrl)) return;
   if (isExcluded([pageUrl], st.settings.excludedSites)) return;
 
-  if (isTopFrame && prev.url && prev.url !== pageUrl && !sameYouTubePage(prev.url, pageUrl)) {
+  const navigated = Boolean(isTopFrame && prev.url && prev.url !== pageUrl && !sameYouTubePage(prev.url, pageUrl));
+  if (navigated) {
     clearTab(tabId, pageUrl);
   }
 
   const nextMeta: TabPageMeta = {
     url: isTopFrame || !prev.url ? pageUrl : prev.url,
-    title: meta.title || prev.title,
-    poster: meta.poster || prev.poster,
-    favicon: meta.favicon || prev.favicon,
+    title: meta.title || (navigated ? '' : prev.title),
+    poster: meta.poster || (navigated ? undefined : prev.poster),
+    favicon: meta.favicon || (navigated ? undefined : prev.favicon),
   };
   tabMeta.set(tabId, nextMeta);
 
@@ -1163,6 +1251,7 @@ function buildRequestHeaders(requestId: string): Record<string, string> | undefi
 }
 
 async function onBeforeRequestMoss(d: chrome.webRequest.OnBeforeRequestDetails): Promise<void> {
+  if (d.type === 'main_frame' || d.type === 'sub_frame') return;
   if (!isHttpsUrl(d.url) || isIgnoredMediaUrl(d.url)) return;
   const tabId = await resolveRequestTabId(d as chrome.webRequest.OnBeforeRequestDetails & { documentUrl?: string });
   if (tabId === null) return;
@@ -1171,13 +1260,9 @@ async function onBeforeRequestMoss(d: chrome.webRequest.OnBeforeRequestDetails):
     noteSegment(tabId, d.url);
     return;
   }
-  if (!cls.kind) return;
+  if (!cls.isManifest) return;
   const headers = buildRequestHeaders(d.requestId);
-  if (cls.isManifest) {
-    await processManifest(tabId, d.url, undefined, headers);
-    return;
-  }
-  await processDirect(tabId, d.url, undefined, undefined, headers);
+  await processManifest(tabId, d.url, undefined, headers);
 }
 
 async function onHeadersReceivedAsync(d: chrome.webRequest.OnHeadersReceivedDetails): Promise<void> {
@@ -1287,10 +1372,13 @@ export function initSniffer(): void {
     const page = pageOf(d.url);
     const before = pages.get(d.tabId);
     pages.set(d.tabId, page);
-    const curMeta = tabMeta.get(d.tabId);
-    if (curMeta) curMeta.url = d.url;
     if (before !== undefined && before !== page && !sameYouTubePage(before, d.url)) {
+      tabMeta.set(d.tabId, { url: d.url, title: '' });
+      tabFrameOrigins.delete(d.tabId);
       clearTab(d.tabId, d.url);
+    } else {
+      const curMeta = tabMeta.get(d.tabId);
+      if (curMeta) curMeta.url = d.url;
     }
   });
 
@@ -1306,6 +1394,7 @@ export function initSniffer(): void {
     tabs.delete(tabId);
     detectedTabs.delete(tabId);
     tabMeta.delete(tabId);
+    tabFrameOrigins.delete(tabId);
     pages.delete(tabId);
     resetTabDetectionState(tabId);
     for (const [origin, entry] of originOwners) {

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Prism Plus — Extension options</title>
+    <title data-i18n="extensionOptions">Prism Plus — Extension options</title>
     <link rel="stylesheet" href="ui.css" />
     <link rel="stylesheet" href="options.css" />
   </head>
@@ -12,11 +12,11 @@
       <header class="hero">
         <span class="tile hero-tile" id="mark"></span>
         <div>
-          <h1>Prism Plus browser integration</h1>
+          <h1 data-i18n="browserIntegration">Prism Plus browser integration</h1>
           <p class="muted" id="source-line" data-i18n="settingsFollowApp">Settings follow the Prism Plus app.</p>
         </div>
         <span class="spacer"></span>
-        <button class="btn" id="sync" type="button">Sync from Prism Plus</button>
+        <button class="btn" id="sync" type="button" data-i18n="syncFromPrism">Sync from Prism Plus</button>
       </header>
 
       <form id="form" class="card" autocomplete="off">
@@ -30,16 +30,16 @@
 
         <section class="field toggle">
           <div>
-            <label for="extensiveDetection">Extensive media detection</label>
-            <p class="muted small">Intercept deep fetch, XHR, and MediaSource streams in the page’s main world.</p>
+            <label for="extensiveDetection" data-i18n="extensiveDetection">Extensive media detection</label>
+            <p class="muted small" data-i18n="extensiveDetectionHint">Intercept deep fetch, XHR, and MediaSource streams in the page’s main world.</p>
           </div>
           <label class="switch"><input type="checkbox" id="extensiveDetection" /><span></span></label>
         </section>
 
         <section class="field toggle">
           <div>
-            <label for="compactPopup">Compact popup layout</label>
-            <p class="muted small">Use tighter spacing and smaller thumbnails in the popup media list.</p>
+            <label for="compactPopup" data-i18n="compactPopup">Compact popup layout</label>
+            <p class="muted small" data-i18n="compactPopupHint">Use tighter spacing and smaller thumbnails in the popup media list.</p>
           </div>
           <label class="switch"><input type="checkbox" id="compactPopup" /><span></span></label>
         </section>
@@ -61,8 +61,8 @@
         </section>
 
         <section class="field">
-          <label for="videoMinDurationSecs">Minimum video duration (seconds)</label>
-          <p class="muted small">Shorter videos will not show the floating page button. 0 = no limit.</p>
+          <label for="videoMinDurationSecs" data-i18n="videoMinDurationSecs">Minimum video duration (seconds)</label>
+          <p class="muted small" data-i18n="videoMinDurationSecsHint">Shorter videos will not show the floating page button. 0 = no limit.</p>
           <input id="videoMinDurationSecs" class="tnum" type="number" min="0" step="1" />
         </section>
 

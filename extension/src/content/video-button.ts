@@ -43,9 +43,23 @@ function formatOptionDetail(o: VideoOption): string {
   return base;
 }
 
+function isYouTubeAdShowing(v: HTMLVideoElement): boolean {
+  if (!IS_YOUTUBE) return false;
+  const player = v.closest('#movie_player');
+  return Boolean(player?.classList.contains('ad-showing') || player?.classList.contains('ad-interrupting'));
+}
+
 function eligible(v: HTMLVideoElement, r: DOMRect, minDurationSecs: number): boolean {
   if (r.width < MIN_W || r.height < MIN_H) return false;
-  if (minDurationSecs > 0 && Number.isFinite(v.duration) && v.duration > 0 && v.duration < minDurationSecs) return false;
+  if (
+    minDurationSecs > 0 &&
+    !isYouTubeAdShowing(v) &&
+    Number.isFinite(v.duration) &&
+    v.duration > 0 &&
+    v.duration < minDurationSecs
+  ) {
+    return false;
+  }
   // Small muted autoplay loops without controls are decorative/ads.
   if (v.muted && v.autoplay && v.loop && !v.controls && (r.width < 400 || r.height < 225)) return false;
   // A video the page hides (display, visibility or opacity) but keeps in its layout, like the
@@ -165,6 +179,7 @@ export class VideoButton {
     if (this.fullscreen.active) this.hide(true);
   });
   private hideTimer: ReturnType<typeof setTimeout> | undefined;
+  private warmTimer: ReturnType<typeof setTimeout> | undefined;
   private rafPending = false;
   private lastX = -1;
   private lastY = -1;
@@ -350,9 +365,20 @@ export class VideoButton {
         this.overUi = true;
         clearTimeout(this.hideTimer);
         this.hideTimer = undefined;
+        if (el === this.controls && IS_YOUTUBE && youtubeVideoId(location.href) && !this.warmTimer) {
+          const url = location.href;
+          this.warmTimer = setTimeout(() => {
+            this.warmTimer = undefined;
+            if (this.overUi && location.href === url) {
+              void sendInternal({ kind: 'warmYouTubeProbe', pageUrl: url });
+            }
+          }, 150);
+        }
       });
       el.addEventListener('pointerleave', () => {
         this.overUi = false;
+        clearTimeout(this.warmTimer);
+        this.warmTimer = undefined;
         this.scheduleHide();
       });
     }
@@ -449,7 +475,13 @@ export class VideoButton {
     if (!v || !this.host) return;
     const t = targetOf(v);
     if (this.fullscreen.active || !v.isConnected || !t || videoIdentity(v) !== this.currentIdentity) return this.hide(true);
-    if (this.minDurationSecs > 0 && Number.isFinite(v.duration) && v.duration > 0 && v.duration < this.minDurationSecs) {
+    if (
+      this.minDurationSecs > 0 &&
+      !isYouTubeAdShowing(v) &&
+      Number.isFinite(v.duration) &&
+      v.duration > 0 &&
+      v.duration < this.minDurationSecs
+    ) {
       return this.hide(true);
     }
     const r = t.getBoundingClientRect();
@@ -546,17 +578,32 @@ export class VideoButton {
     return { pageUrl, title, sources, ...(post ? { postUrl: post } : {}), key: `${pageUrl}|${post ?? ''}|${src}` };
   }
 
-  private options(): Promise<VideoOptionsResult | undefined> {
+  private options(bypassCache = false): Promise<VideoOptionsResult | undefined> {
     const c = this.context();
-    const hit = this.cache.get(c.key);
+    const hit = !bypassCache ? this.cache.get(c.key) : undefined;
     if (hit && Date.now() - hit.at < 600_000) return hit.res;
     const res = sendInternal<VideoOptionsResult>({ kind: 'videoOptions', pageUrl: c.pageUrl, title: c.title, sources: c.sources, ...(c.postUrl ? { postUrl: c.postUrl } : {}) });
     this.cache.set(c.key, { at: Date.now(), res });
-    // Don't cache failures/empties for long.
+    // Don't cache failures, empties, or provisional instant lists while Prism `probeVideo` is still warming.
     void res.then((r) => {
-      if ((!r || !r.options.length) && this.cache.get(c.key)?.res === res) this.cache.delete(c.key);
+      if ((!r || !r.options.length || r.probing) && this.cache.get(c.key)?.res === res) this.cache.delete(c.key);
     });
     return res;
+  }
+
+  /** Called when background `warmYouTubeProbe` resolves with exact `yt-dlp` formats & sizes. */
+  onOptionsReady(probedUrl: string): void {
+    const probedId = youtubeVideoId(probedUrl);
+    if (!probedId || youtubeVideoId(location.href) !== probedId) return;
+    this.cache.clear();
+    if (!this.menuOpen || !this.current) return;
+    const session = this.menuSession;
+    const ctx = this.context();
+    void this.options(true).then((res) => {
+      if (session !== this.menuSession || !this.menuOpen) return;
+      if (ctx.key !== this.context().key) return;
+      if (res?.options.length) this.renderMenu(ctx.title, ctx.key, res);
+    });
   }
 
   private closeMenu(): void {
@@ -586,8 +633,9 @@ export class VideoButton {
     const session = ++this.menuSession;
     const ctx = this.context();
     const isYouTubeWatch = IS_YOUTUBE && Boolean(youtubeVideoId(ctx.pageUrl));
+    // Always clear previous video's menu DOM so stale items never flash while loading.
+    this.menu.innerHTML = `<div class="loading"><span class="spin"></span>${t('findingQualities')}</div>`;
     if (!isYouTubeWatch) {
-      this.menu.innerHTML = `<div class="loading"><span class="spin"></span>${t('findingQualities')}</div>`;
       // On a video site's single post / video page "Best quality" works right away: the app picks
       // the best format (within the preferred quality) once it has read the page.
       const best = this.bestTarget(ctx);

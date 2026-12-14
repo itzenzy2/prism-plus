@@ -269,6 +269,7 @@ export function parseDashManifest(xml: string, mpdUrl: string): DashInfo {
         const target = type === 'video' ? video : type === 'audio' ? audio : text;
         const repOut: DashRep = {
           id: repsId,
+          ...(type === 'video' ? { rawIndex: video.length } : {}),
           type,
           bandwidth: num(attr(repAttrs, 'bandwidth')) ?? num(attr(setAttrs, 'bandwidth')),
           width,

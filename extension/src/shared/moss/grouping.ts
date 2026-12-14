@@ -79,30 +79,38 @@ export function classifyContentType(contentType?: string | null): MediaKind | un
   return undefined;
 }
 
+const NON_MEDIA_CT_RE = /^(?:text\/(?:html|css|javascript|ecmascript)|application\/(?:xhtml\+xml|json|javascript|ecmascript|pdf|zip|octet-stream)|image\/|font\/)/i;
+
 export function classifyUrl(url: string, contentType?: string | null): UrlClassification {
   const ext = extensionOf(url);
   const fromCt = classifyContentType(contentType);
+  const rawCt = (contentType?.split(';')[0] ?? '').trim().toLowerCase();
+  const nonMediaHtml = Boolean(rawCt && NON_MEDIA_CT_RE.test(rawCt) && rawCt !== 'application/octet-stream');
 
   if (ext === 'm3u8' || fromCt === 'hls') {
+    if (rawCt === 'text/html' || rawCt === 'application/xhtml+xml') return { isSegment: false, ext };
     return { kind: 'hls', isManifest: 'hls', isSegment: false, ext };
   }
   if (ext === 'mpd' || fromCt === 'dash') {
+    if (rawCt === 'text/html' || rawCt === 'application/xhtml+xml') return { isSegment: false, ext };
     return { kind: 'dash', isManifest: 'dash', isSegment: false, ext };
   }
   if (SUBTITLE_EXT.has(ext)) {
+    if (nonMediaHtml) return { isSegment: false, ext };
     // Subtitle segments inside a subtitles playlist are handled by the parser.
     return { kind: 'subtitles', isSegment: false, ext };
   }
   if (fromCt === 'subtitles') {
     return { kind: 'subtitles', isSegment: false, ext };
   }
-  if (SEGMENT_EXT.has(ext) || (contentType ?? '').toLowerCase().startsWith('video/mp2t')) {
+  if (SEGMENT_EXT.has(ext) || rawCt.startsWith('video/mp2t')) {
+    if (nonMediaHtml) return { isSegment: false, ext };
     return { isSegment: true, ext };
   }
-  if (fromCt === 'direct' || DIRECT_VIDEO_EXT.has(ext)) {
+  if (fromCt === 'direct' || (!nonMediaHtml && DIRECT_VIDEO_EXT.has(ext))) {
     return { kind: 'direct', isSegment: false, ext };
   }
-  if (fromCt === 'audio' || AUDIO_EXT.has(ext)) {
+  if (fromCt === 'audio' || (!nonMediaHtml && AUDIO_EXT.has(ext))) {
     return { kind: 'audio', isSegment: false, ext };
   }
   if (/^data:video\//i.test(url) || /^blob:/i.test(url)) {
@@ -237,6 +245,9 @@ export function mergeDetection(existing: DetectedMedia, next: DetectedMedia): De
     height: next.height ?? existing.height,
     fps: next.fps ?? existing.fps,
     qualityHeights: next.qualityHeights ?? existing.qualityHeights,
+    youtubeFormats: next.youtubeFormats ?? existing.youtubeFormats,
+    youtubeAudio: next.youtubeAudio ?? existing.youtubeAudio,
+    probedFormats: next.probedFormats ?? existing.probedFormats,
     portrait: next.portrait ?? existing.portrait,
     contentType: next.contentType ?? existing.contentType,
     hasAudio: next.hasAudio ?? existing.hasAudio,
@@ -246,6 +257,7 @@ export function mergeDetection(existing: DetectedMedia, next: DetectedMedia): De
     drmReason: next.drmReason ?? existing.drmReason,
     segmentCount: next.segmentCount ?? existing.segmentCount,
     requestCount: Math.max(existing.requestCount ?? 0, next.requestCount ?? 0) || existing.requestCount,
+    supported: next.supported ?? existing.supported,
     unsupportedReason: next.unsupportedReason ?? existing.unsupportedReason,
     probeState: next.probeState === 'done' ? 'done' : (existing.probeState ?? next.probeState),
     headers: next.headers ?? existing.headers,
@@ -402,6 +414,7 @@ function hlsOptions(detection: DetectedMedia): MediaOption[] {
           : undefined,
       estimatedSize: Boolean(bandwidth && duration),
       url: variant.url,
+      variantIndex: variant.rawIndex ?? index,
       codecs: variant.codecs,
     };
   });
@@ -424,6 +437,7 @@ function hlsOptions(detection: DetectedMedia): MediaOption[] {
 
 function dashOptions(detection: DetectedMedia): MediaOption[] {
   const duration = detection.duration ?? detection.dash?.duration;
+  const audioBitrate = detection.dash?.audio[0]?.bandwidth ?? (detection.dash?.audio.length ? 128_000 : 0);
   const video: MediaOption[] = (detection.dash?.video ?? []).map((rep, index) => ({
     id: `v:${detection.id}:${index}:${rep.id}`,
     role: 'video',
@@ -431,9 +445,10 @@ function dashOptions(detection: DetectedMedia): MediaOption[] {
     height: rep.height,
     fps: rep.fps,
     bandwidth: rep.bandwidth,
-    size: rep.bandwidth && duration ? Math.round((rep.bandwidth * duration) / 8) : undefined,
+    size: rep.bandwidth && duration ? Math.round(((rep.bandwidth + audioBitrate) * duration) / 8) : undefined,
     estimatedSize: Boolean(rep.bandwidth && duration),
     repId: rep.id,
+    variantIndex: rep.rawIndex ?? index,
     codecs: rep.codecs,
   }));
   video.sort((a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.bandwidth ?? 0) - (a.bandwidth ?? 0));
@@ -482,25 +497,124 @@ function directOptions(detection: DetectedMedia): MediaOption[] {
 }
 
 function youtubeOptions(detection: DetectedMedia): MediaOption[] {
+  const rendered = detection.height && detection.height > 0 ? detection.height : undefined;
+
+  // 1) Exact Prism `probeVideo` formats (warm from `yt-dlp -J`): exact IDs, labels, codecs & sizes.
+  if (detection.probedFormats?.length) {
+    const videos = detection.probedFormats.filter((f) => f.kind === 'video');
+    const targetH = rendered ?? YOUTUBE_UNKNOWN_HEIGHT_CEILING;
+    const defaultVideo =
+      videos.find((f) => f.height && f.height <= targetH && !f.hdr) ?? videos[0];
+    return detection.probedFormats.map((f) => ({
+      id: `ytp:${detection.id}:${f.id}`,
+      role: f.kind === 'audio' ? 'audio' : 'video',
+      detectionId: detection.id,
+      label: f.label,
+      detail: f.note,
+      formatId: f.id,
+      height: f.height,
+      fps: f.fps,
+      hdr: f.hdr,
+      codecs: f.codecs,
+      size: f.size,
+      estimatedSize: f.estimatedSize ?? true,
+      url: detection.url,
+      isDefault: defaultVideo ? f.id === defaultVideo.id : false,
+    }));
+  }
+
+  // 2) Instant 0 ms formats from `#movie_player.getPlayerResponse()` (real sizes, codecs, fps, HDR).
+  const ytFormats = detection.youtubeFormats ?? [];
+  if (ytFormats.length) {
+    const targetH = rendered ?? YOUTUBE_UNKNOWN_HEIGHT_CEILING;
+    const defaultFmt =
+      ytFormats.find((f) => f.height <= targetH && !f.hdr) ?? ytFormats[0];
+    const videoOpts: MediaOption[] = ytFormats.map((f, idx) => {
+      const fpsTag = f.fps && f.fps >= 48 ? `${f.fps}` : '';
+      const hdrTag = f.hdr ? '-hdr' : '';
+      const formatId = `v${f.height}p${fpsTag}${hdrTag}`;
+      return {
+        id: `y:${detection.id}:${formatId}:${idx}`,
+        role: 'video',
+        detectionId: detection.id,
+        height: f.height,
+        fps: f.fps,
+        hdr: f.hdr,
+        codecs: f.vcodec,
+        size: f.size,
+        estimatedSize: f.estimatedSize ?? true,
+        formatId,
+        url: detection.url,
+        isDefault: f === defaultFmt,
+      };
+    });
+    const audio = detection.youtubeAudio;
+    const audioOpts: MediaOption[] = [
+      {
+        id: `ya:${detection.id}:a-m4a`,
+        role: 'audio',
+        detectionId: detection.id,
+        label: 'Audio · M4A',
+        formatId: 'a-m4a',
+        codecs: 'AAC',
+        size: audio?.m4aSize,
+        estimatedSize: audio?.estimatedSize ?? true,
+        url: detection.url,
+      },
+      {
+        id: `ya:${detection.id}:a-mp3`,
+        role: 'audio',
+        detectionId: detection.id,
+        label: 'Audio · MP3',
+        formatId: 'a-mp3',
+        codecs: 'MP3',
+        size: audio?.mp3EstSize,
+        estimatedSize: true,
+        url: detection.url,
+      },
+    ];
+    return [...videoOpts, ...audioOpts];
+  }
+
+  // 3) Fallback synthetic ladder before `#movie_player` populates `streamingData`.
   const advertised = (detection.qualityHeights ?? []).filter(
     (height) => Number.isFinite(height) && height > 0,
   );
   const ceiling = advertised.length ? Math.max(...advertised) : detection.height;
   const ladder = youtubeQualityLadder(ceiling);
-  const rendered = detection.height && detection.height > 0 ? detection.height : undefined;
   const selected = rendered
     ? (ladder.find((height) => height <= rendered) ?? ladder[0])
     : ladder.includes(YOUTUBE_UNKNOWN_HEIGHT_CEILING)
       ? YOUTUBE_UNKNOWN_HEIGHT_CEILING
       : ladder[0];
-  return ladder.map((height) => ({
+  const videoOpts: MediaOption[] = ladder.map((height) => ({
     id: `y:${detection.id}:${height}`,
     role: 'video' as const,
     detectionId: detection.id,
     height,
+    formatId: `v${height}p`,
     url: detection.url,
     isDefault: height === selected,
   }));
+  return [
+    ...videoOpts,
+    {
+      id: `ya:${detection.id}:a-m4a`,
+      role: 'audio',
+      detectionId: detection.id,
+      label: 'Audio · M4A',
+      formatId: 'a-m4a',
+      url: detection.url,
+    },
+    {
+      id: `ya:${detection.id}:a-mp3`,
+      role: 'audio',
+      detectionId: detection.id,
+      label: 'Audio · MP3',
+      formatId: 'a-mp3',
+      url: detection.url,
+    },
+  ];
 }
 
 function buildGroup(
@@ -541,6 +655,11 @@ function buildGroup(
       : bucket === 'dash'
         ? Boolean(dash?.audio.length) || detections.some((item) => item.hasAudio !== false)
         : detections.some((item) => item.kind === 'audio' || item.hasAudio !== false);
+  const supported =
+    primary.kind !== 'blob' &&
+    detections.some((item) => item.supported !== false);
+  const unsupportedReason = detections.find((item) => item.unsupportedReason)?.unsupportedReason;
+  const error = detections.find((item) => item.error)?.error;
   return {
     id: key,
     bucket,
@@ -553,6 +672,9 @@ function buildGroup(
     duration: primary.duration ?? hls?.duration ?? dash?.duration,
     isLive: detections.some((item) => item.isLive || item.hls?.isLive),
     drm: detections.some((item) => item.drm),
+    supported,
+    ...(unsupportedReason ? { unsupportedReason } : {}),
+    ...(error ? { error } : {}),
     hasVideo,
     hasAudio,
     noisy: groupIsNoise(detections),
@@ -610,7 +732,14 @@ export function groupDetections(detections: DetectedMedia[]): MediaGroup[] {
     group.primary = primaryDetection;
     groups.push(group);
   }
+  const hasRealVideo = groups.some((g) => g.supported && g.hasVideo);
   for (const detection of singles) {
+    if (detection.kind === 'blob') {
+      // Suppress informational MSE placeholders once real manifests/videos exist on the tab.
+      if (hasRealVideo) continue;
+      groups.push(buildGroup(`blob:${detection.id}`, 'direct', [detection], []));
+      continue;
+    }
     const bucket = kindBucket(detection.kind);
     groups.push(
       buildGroup(

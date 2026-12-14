@@ -6,6 +6,7 @@ import { STATE_KEY, type StoredState, defaultState, normalizeSettings, normalize
 
 let cached: StoredState | null = null;
 let loading: Promise<StoredState> | null = null;
+let writeQueue: Promise<unknown> = Promise.resolve();
 
 /** Loads the persisted state (cached in memory for the life of the worker). */
 export function getState(): Promise<StoredState> {
@@ -25,11 +26,16 @@ export function peekState(): StoredState | null {
   return cached;
 }
 
-export async function updateState(patch: Partial<StoredState>): Promise<StoredState> {
-  const cur = await getState();
-  cached = { ...cur, ...patch };
-  await api.storage.local.set({ [STATE_KEY]: cached });
-  return cached;
+export function updateState(patch: Partial<StoredState>): Promise<StoredState> {
+  const run = async (): Promise<StoredState> => {
+    const cur = await getState();
+    cached = { ...cur, ...patch };
+    await api.storage.local.set({ [STATE_KEY]: cached });
+    return cached;
+  };
+  const next = writeQueue.then(run, run);
+  writeQueue = next.catch(() => undefined);
+  return next;
 }
 
 /** Settings from the app's hello reply; ignored while the user has local overrides. */

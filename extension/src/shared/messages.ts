@@ -41,12 +41,16 @@ export interface VideoOptionsResult {
   title?: string;
   options: VideoOption[];
   notice?: string;
+  /** True while Prism `probeVideo` is still warming in the background to upgrade instant player formats. */
+  probing?: boolean;
 }
 
 export type InternalMessage =
   | { kind: 'bypass'; url?: string; ts: number }
+  | { kind: 'warmYouTubeProbe'; pageUrl: string }
   | { kind: 'videoOptions'; pageUrl: string; title: string; sources?: ElementSource[]; postUrl?: string }
   | { kind: 'videoDownload'; pageUrl: string; title: string; option: VideoOption }
+  | { kind: 'downloadPageWithPrism'; tabId?: number; pageUrl: string; title?: string }
   | { kind: 'popupState'; tabId: number }
   | { kind: 'refreshStatus' }
   | { kind: 'downloadMedia'; tabId: number; key: string }
@@ -75,6 +79,7 @@ export type InternalMessage =
   | { kind: 'setCompactPopup'; compact: boolean }
   | { kind: 'rescanTab'; tabId: number }
   | { kind: 'hideGroup'; tabId: number; groupId: string }
+  | { kind: 'unhideGroup'; tabId: number; groupId: string }
   | { kind: 'unhideAllGroups'; tabId: number };
 
 export interface PopupState {

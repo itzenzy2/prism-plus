@@ -1031,116 +1031,64 @@ impl VideoJob {
             return Err(anyhow!("stopped"));
         }
 
-        let cache_key = canonical_probe_key(&page_url);
-        let mut reused_cached_probe = false;
-        let mut probe = {
-            let cached = {
-                let st = core.0.state.lock();
-                st.video_probes
-                    .get(&cache_key)
-                    .or_else(|| st.video_probes.get(&page_url))
-                    .filter(|(at, _)| at.elapsed() < VIDEO_JOB_PROBE_REUSE)
-                    .and_then(|(_, v)| serde_json::from_value::<Probe>(v.clone()).ok())
-            };
-            if let Some(p) = cached {
-                reused_cached_probe = true;
-                p
-            } else {
-                self.probe_fresh(core, &page_url, &ctx).await?
-            }
-        };
-
-        let mut renamed_item: Option<DownloadItem> = None;
-        loop {
-            let mut info = match probe {
-                Probe::Video(info) => info,
-                Probe::Playlist(_) => {
-                    return Err(anyhow!(
-                        "This address is a playlist; pick its videos in the video dialog"
-                    ));
-                }
-            };
-            // The formats for the container asked for (the dialog's, else Settings › Video): the
-            // choice's container is what the file is merged into.
-            info.choices = video.choices(&info, wanted_container(spec.get("options"), &settings));
-            let item = renamed_item
-                .get_or_insert_with(|| adopt_name(core, item, &info, &settings, &page_url));
-
-            let opts = output_options(&spec, item, &settings);
-            // The video got shorter since the part was picked: don't save the whole one under its name.
-            if let (Some(s), Some(d)) = (opts.section, info.duration)
-                && s.start + prism_video::section::MIN_LENGTH > d
-            {
-                return Err(anyhow!("The chosen part starts after the end of the video"));
-            }
-            let choice = pick_choice(&info.choices, spec.get("choice"), &settings)
-                .ok_or_else(|| anyhow!("No downloadable format (DRM-protected or unsupported)"))?;
-
-            let plan = if settings.video.accelerate {
-                video.plan(&info, &choice, &opts, &ctx)
-            } else {
-                Plan::YtDlp(video.plan_ytdlp_forced(&info, &choice, &opts, &ctx))
-            };
-            match plan {
-                Plan::Accelerated(plan) => match self.run_accelerated(core, item, plan).await {
-                    Ok(done) => return Ok(done),
-                    // Not enough room to put the video together: yt-dlp would download it all again
-                    // and fill the disk (#49).
-                    Err(e) if e.downcast_ref::<NotEnoughSpace>().is_some() => return Err(e),
-                    Err(e)
-                        if reused_cached_probe
-                            && is_stale_probe_error(&e)
-                            && self.stop.lock().is_none() =>
-                    {
-                        tracing::info!(
-                            "cached probe stream link expired ({e:#}); re-probing fresh"
-                        );
-                        reused_cached_probe = false;
-                        self.handles.lock().clear();
-                        {
-                            let mut st = core.0.state.lock();
-                            st.video_probes.remove(&cache_key);
-                            st.video_probes.remove(&page_url);
-                        }
-                        probe = self.probe_fresh(core, &page_url, &ctx).await?;
-                        continue;
-                    }
-                    Err(e) if self.stop.lock().is_none() => {
-                        tracing::warn!(
-                            "accelerated video download failed ({e:#}); falling back to yt-dlp"
-                        );
-                        self.handles.lock().clear();
-                        let job = video.plan_ytdlp_forced(&info, &choice, &opts, &ctx);
-                        let done = self.run_ytdlp(core, job).await;
-                        // yt-dlp saved the video by itself: what the first try downloaded is of no
-                        // use now, and its folder would stay next to the video (#108).
-                        if done.is_ok() {
-                            remove_temp_dir(&video_temp_dir(item)).await;
-                        }
-                        return done;
-                    }
-                    Err(e) => return Err(e),
-                },
-                Plan::YtDlp(job) => return self.run_ytdlp(core, job).await,
-            }
-        }
-    }
-
-    async fn probe_fresh(
-        &self,
-        core: &Core,
-        page_url: &str,
-        ctx: &RequestContext,
-    ) -> Result<Probe> {
         self.set(|s| s.detail = Some("Resolving formats".into()));
         let probe = tokio::select! {
-            r = core.0.video.probe(page_url, ctx) => r.map_err(|e| anyhow!("{e}"))?,
+            r = video.probe(&page_url, &ctx) => r.map_err(|e| anyhow!("{e}"))?,
             _ = self.cancel.cancelled() => return Err(anyhow!("stopped")),
         };
-        if let Ok(val) = serde_json::to_value(&probe) {
-            remember_probe(&mut core.0.state.lock().video_probes, page_url, val);
+        let mut info = match probe {
+            Probe::Video(info) => info,
+            Probe::Playlist(_) => {
+                return Err(anyhow!(
+                    "This address is a playlist; pick its videos in the video dialog"
+                ));
+            }
+        };
+        // The formats for the container asked for (the dialog's, else Settings › Video): the
+        // choice's container is what the file is merged into.
+        info.choices = video.choices(&info, wanted_container(spec.get("options"), &settings));
+        let renamed = adopt_name(core, item, &info, &settings, &page_url);
+        let item = &renamed;
+
+        let opts = output_options(&spec, item, &settings);
+        // The video got shorter since the part was picked: don't save the whole one under its name.
+        if let (Some(s), Some(d)) = (opts.section, info.duration)
+            && s.start + prism_video::section::MIN_LENGTH > d
+        {
+            return Err(anyhow!("The chosen part starts after the end of the video"));
         }
-        Ok(probe)
+        let choice = pick_choice(&info.choices, spec.get("choice"), &settings)
+            .ok_or_else(|| anyhow!("No downloadable format (DRM-protected or unsupported)"))?;
+
+        let plan = if settings.video.accelerate {
+            video.plan(&info, &choice, &opts, &ctx)
+        } else {
+            Plan::YtDlp(video.plan_ytdlp_forced(&info, &choice, &opts, &ctx))
+        };
+        match plan {
+            Plan::Accelerated(plan) => match self.run_accelerated(core, item, plan).await {
+                Ok(done) => Ok(done),
+                // Not enough room to put the video together: yt-dlp would download it all again
+                // and fill the disk (#49).
+                Err(e) if e.downcast_ref::<NotEnoughSpace>().is_some() => Err(e),
+                Err(e) if self.stop.lock().is_none() => {
+                    tracing::warn!(
+                        "accelerated video download failed ({e:#}); falling back to yt-dlp"
+                    );
+                    self.handles.lock().clear();
+                    let job = video.plan_ytdlp_forced(&info, &choice, &opts, &ctx);
+                    let done = self.run_ytdlp(core, job).await;
+                    // yt-dlp saved the video by itself: what the first try downloaded is of no
+                    // use now, and its folder would stay next to the video (#108).
+                    if done.is_ok() {
+                        remove_temp_dir(&video_temp_dir(item)).await;
+                    }
+                    done
+                }
+                Err(e) => Err(e),
+            },
+            Plan::YtDlp(job) => self.run_ytdlp(core, job).await,
+        }
     }
 
     async fn run_accelerated(
@@ -1261,7 +1209,7 @@ impl VideoJob {
                     for (other, _) in &handles {
                         other.cancel(false);
                     }
-                    return Err(wrap_engine_err(e));
+                    return Err(anyhow!("{}", e.user_message()));
                 }
             }
         }
@@ -1467,7 +1415,7 @@ async fn find_part(
 ) -> Result<HashMap<String, PartPiece>> {
     use prism_video::index::{self, IndexError};
     let settings = core.settings();
-    let engine_err = wrap_engine_err;
+    let engine_err = |e: EngineError| anyhow!("{}", e.user_message());
     let mut out = HashMap::new();
     for s in &plan.streams {
         if !matches!(
@@ -1642,20 +1590,6 @@ fn output_options(
         o.file_template = format!("{}.%(ext)s", stem.replace('%', "%%"));
     }
     o
-}
-
-fn wrap_engine_err(e: EngineError) -> anyhow::Error {
-    let msg = e.user_message();
-    anyhow::Error::new(e).context(msg)
-}
-
-fn is_stale_probe_error(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<EngineError>().is_some_and(|e| {
-        matches!(
-            e,
-            EngineError::Http { status: 403 | 410 } | EngineError::LinkExpired
-        )
-    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2122,10 +2056,8 @@ impl TorrentJob {
 // ----- video probing for the UI & tools -----------------------------------------------------
 
 /// How long a page's probe answers new requests (the in-page menu opening again, the video
-/// window).
+/// window); the download itself still probes fresh.
 pub(crate) const PROBE_REUSE: Duration = Duration::from_secs(600);
-/// How long `VideoJob::run` reuses a recent cached probe before re-probing fresh.
-const VIDEO_JOB_PROBE_REUSE: Duration = Duration::from_secs(300);
 /// How long a probe stays for a format picked later in the in-page menu.
 pub(crate) const PROBE_KEEP: Duration = Duration::from_secs(1800);
 /// Most probes kept at once. One YouTube probe holds every format and caption track (up to a
@@ -2809,24 +2741,5 @@ mod tests {
                 "v2160p"
             );
         }
-    }
-
-    #[test]
-    fn wrapped_engine_error_preserves_message_and_stale_detection() {
-        let e403 = wrap_engine_err(EngineError::Http { status: 403 });
-        assert_eq!(
-            e403.to_string(),
-            EngineError::Http { status: 403 }.user_message()
-        );
-        assert!(is_stale_probe_error(&e403));
-
-        let e410 = wrap_engine_err(EngineError::Http { status: 410 });
-        assert!(is_stale_probe_error(&e410));
-
-        let expired = wrap_engine_err(EngineError::LinkExpired);
-        assert!(is_stale_probe_error(&expired));
-
-        let e404 = wrap_engine_err(EngineError::Http { status: 404 });
-        assert!(!is_stale_probe_error(&e404));
     }
 }

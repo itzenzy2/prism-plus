@@ -7,6 +7,8 @@ export type DetectionOrigin = 'network' | 'page' | 'media-element' | 'manual' | 
 
 export interface HlsVariant {
   url: string;
+  /** 0-based index of this `#EXT-X-STREAM-INF` in raw master playlist order (matches Rust `VariantSelection::Index`). */
+  rawIndex?: number;
   bandwidth?: number;
   width?: number;
   height?: number;
@@ -87,6 +89,8 @@ export interface DashSegmentTemplate {
 
 export interface DashRep {
   id: string;
+  /** 0-based index of this video representation in raw MPD order (matches Rust `VariantSelection::Index`). */
+  rawIndex?: number;
   type: 'video' | 'audio' | 'text';
   bandwidth?: number;
   width?: number;
@@ -118,6 +122,42 @@ export interface DashInfo {
 
 /* --------------------------- Detections -------------------------------- */
 
+export interface YouTubeFormatInfo {
+  /** Short-side quality rung (`1080`, `2160`, `720`, etc.). */
+  height: number;
+  width?: number;
+  /** Raw format height (`1920` for portrait `1080x1920`). */
+  rawHeight?: number;
+  fps?: number;
+  hdr?: boolean;
+  vcodec?: string;
+  container?: string;
+  /** Combined video + best audio bytes (exact `contentLength` when available, else bitrate estimate). */
+  size?: number;
+  estimatedSize?: boolean;
+  qualityLabel?: string;
+}
+
+export interface YouTubeAudioInfo {
+  m4aSize?: number;
+  opusSize?: number;
+  mp3EstSize?: number;
+  estimatedSize?: boolean;
+}
+
+export interface ProbedVideoFormat {
+  id: string;
+  label: string;
+  note?: string;
+  kind: 'video' | 'audio';
+  height?: number;
+  fps?: number;
+  hdr?: boolean;
+  codecs?: string;
+  size?: number;
+  estimatedSize?: boolean;
+}
+
 export interface DetectedMedia {
   id: string;
   tabId: number;
@@ -141,6 +181,12 @@ export interface DetectedMedia {
    * labels them (the short side, so a portrait 1080x1920 video reports 1080).
    */
   qualityHeights?: number[];
+  /** YouTube only: real formats extracted at 0 ms from `#movie_player.getPlayerResponse()`. */
+  youtubeFormats?: YouTubeFormatInfo[];
+  /** YouTube only: audio stream byte sizes extracted from `#movie_player.getPlayerResponse()`. */
+  youtubeAudio?: YouTubeAudioInfo;
+  /** Exact formats returned by Prism Plus `probeVideo` (`yt-dlp -J`) when warm. */
+  probedFormats?: ProbedVideoFormat[];
   /**
    * YouTube only: the video is taller than wide. yt-dlp stores such a stream's
    * `height` as the long side (1080x1920 reports 1920), so the native format
@@ -186,11 +232,18 @@ export interface MediaOption {
   label?: string;
   height?: number;
   fps?: number;
+  hdr?: boolean;
   bandwidth?: number;
   size?: number;
   estimatedSize?: boolean;
   url?: string;
   repId?: string;
+  /** Raw 0-based manifest index matching Rust `VariantSelection::Index`. */
+  variantIndex?: number;
+  /** Exact Prism `Choice.id` (e.g. `v1080p60`, `a-m4a`) when known. */
+  formatId?: string;
+  /** Secondary note from Prism `probeVideo` (e.g. `MP4 · ~159 MB`). */
+  detail?: string;
   lang?: string;
   codecs?: string;
   isDefault?: boolean;
@@ -208,6 +261,9 @@ export interface MediaGroup {
   duration?: number;
   isLive: boolean;
   drm: boolean;
+  supported: boolean;
+  unsupportedReason?: string;
+  error?: string;
   hasVideo: boolean;
   hasAudio: boolean;
   /**

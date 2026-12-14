@@ -4,6 +4,7 @@ import { icons, prismMark } from '../shared/icons';
 import {
   ALL_FILTER_TYPES,
   DEFAULT_FILTERS,
+  type DetectedMedia,
   type FilterState,
   type FilterType,
   type MediaGroup,
@@ -46,6 +47,20 @@ let toastUndoAction: (() => void) | null = null;
 
 function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+}
+
+function tr(key: string, fallback: string, ...subs: string[]): string {
+  if (IS_DEMO) return fallback;
+  try {
+    const msg = t(key as Parameters<typeof t>[0], subs.length ? subs : undefined);
+    return !msg || msg === key ? fallback : msg;
+  } catch {
+    return fallback;
+  }
+}
+
+function mutedIcon(size = 11): string {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="m22 9-6 6"/><path d="m16 9 6 6"/></svg>`;
 }
 
 function isRestrictedUrl(url: string): boolean {
@@ -120,10 +135,10 @@ document.addEventListener('click', (e) => {
 function connectionChipHtml(c: ConnectionInfo, versionFallback?: string): string {
   const ver = c.appVersion || versionFallback;
   if (c.state === 'connected') {
-    return `<span class="chip ok tnum" id="conn" data-state="connected"><span class="dot"></span>${esc(t('connected'))}${ver ? ` · v${esc(ver)}` : ''}</span>`;
+    return `<span class="chip ok tnum" id="conn" data-state="connected"><span class="dot"></span>${esc(tr('connected', 'Connected'))}${ver ? ` · v${esc(ver)}` : ''}</span>`;
   }
   if (c.state === 'unknown') {
-    return `<span class="chip unknown" id="conn" data-state="unknown"><span class="dot"></span>${esc(t('checking'))}</span>`;
+    return `<span class="chip unknown" id="conn" data-state="unknown"><span class="dot"></span>${esc(tr('checking', 'Checking…'))}</span>`;
   }
   return `<span class="chip bad" id="conn" data-state="${esc(c.state)}"><span class="dot"></span>Prism Plus off</span>`;
 }
@@ -131,16 +146,16 @@ function connectionChipHtml(c: ConnectionInfo, versionFallback?: string): string
 function alertCardHtml(c: ConnectionInfo): string {
   if (c.state === 'connected' || c.state === 'unknown') return '';
   const missing = c.state === 'host_missing';
-  const title = missing ? t('integrationMissing') : 'Prism Plus isn’t reachable';
+  const title = missing ? tr('integrationMissing', 'Browser integration isn’t installed') : tr('prismUnreachable', 'Prism Plus isn’t reachable');
   const hint = missing
     ? 'Open Prism Plus › Settings › Browser integration and click Repair. Direct files and subtitles still download via browser fallback.'
     : 'Start Prism Plus, or repair browser integration in Settings. Direct files and subtitles still download via browser fallback.';
   return `<section class="alert card" id="fix">
     <span class="ic">${icons.alert(18)}</span><b>${esc(title)}</b>
-    <p>${esc(hint)}${c.error ? `<br><span class="small">${esc(t('details', c.error))}</span>` : ''}</p>
+    <p>${esc(hint)}${c.error ? `<br><span class="small">${esc(tr('details', `Details: ${c.error}`, c.error))}</span>` : ''}</p>
     <div class="actions">
-      ${missing ? '' : `<button type="button" class="btn primary sm" data-act="launch">${icons.external(13)}Start Prism</button>`}
-      <button type="button" class="btn sm" data-act="retry">${icons.refresh(13)}${esc(t('retry'))}</button>
+      ${missing ? '' : `<button type="button" class="btn primary sm" data-act="launch">${icons.external(13)}${esc(tr('startPrism', 'Start Prism'))}</button>`}
+      <button type="button" class="btn sm" data-act="retry">${icons.refresh(13)}${esc(tr('retry', 'Retry'))}</button>
     </div>
   </section>`;
 }
@@ -176,17 +191,67 @@ function groupKindIcon(group: MediaGroup): string {
   return icons.film(16);
 }
 
+function mapCodecToken(token: string): string {
+  const raw = token.trim();
+  if (!raw) return '';
+  const lower = raw.toLowerCase();
+  if (/^h\.?264$/i.test(raw) || lower.startsWith('avc1') || lower.includes('h264')) return 'H.264';
+  if (/^h\.?265$/i.test(raw)) return 'H.265';
+  if (/^hevc$/i.test(raw) || lower.startsWith('hev1') || lower.startsWith('hvc1') || lower.includes('hevc')) return 'HEVC';
+  if (/^vp9$/i.test(raw) || lower.startsWith('vp09') || lower.startsWith('vp9')) return 'VP9';
+  if (/^vp8$/i.test(raw) || lower.startsWith('vp08') || lower.startsWith('vp8')) return 'VP8';
+  if (/^av1$/i.test(raw) || lower.startsWith('av01') || lower === 'av1') return 'AV1';
+  if (/^aac$/i.test(raw) || lower.startsWith('mp4a') || lower.includes('aac')) return 'AAC';
+  if (/^opus$/i.test(raw) || lower.includes('opus')) return 'Opus';
+  if (/^mp3$/i.test(raw) || lower.includes('mp3') || lower.includes('mp4a.40.34')) return 'MP3';
+  if (/^flac$/i.test(raw) || lower.includes('flac')) return 'FLAC';
+  if (/^e-ac-3$/i.test(raw) || lower.includes('ec-3') || lower.includes('ec3')) return 'E-AC-3';
+  if (/^ac-3$/i.test(raw) || lower.includes('ac-3') || lower.includes('ac3')) return 'AC-3';
+  if (/^vorbis$/i.test(raw) || lower.includes('vorbis')) return 'Vorbis';
+  return '';
+}
+
+function shortCodec(codecs?: string, role?: MediaOption['role']): string {
+  if (!codecs) return '';
+  const parts = codecs.split(/[,;]+/).map(mapCodecToken).filter(Boolean);
+  if (!parts.length) return '';
+  if (role === 'audio') {
+    return parts.find((p) => /^(AAC|Opus|MP3|FLAC|AC-3|E-AC-3|Vorbis)$/.test(p)) ?? parts[0]!;
+  }
+  return parts.find((p) => /^(H\.264|VP9|VP8|AV1|HEVC|H\.265)$/.test(p)) ?? parts[0]!;
+}
+
+function formatBitrate(bps?: number): string {
+  if (!bps || !Number.isFinite(bps) || bps <= 0) return '';
+  if (bps >= 1_000_000) {
+    const mbps = bps / 1_000_000;
+    return `${mbps >= 10 ? Math.round(mbps) : mbps.toFixed(1)} Mbps`;
+  }
+  return `${Math.round(bps / 1000)} kbps`;
+}
+
 function formatOptionLabel(opt: MediaOption): string {
+  if (opt.detail && opt.label) {
+    return `${opt.label} · ${opt.detail}`;
+  }
   const size = optionSizeLabel(opt);
+  const bitrate = !size ? formatBitrate(opt.bandwidth) : '';
   if (opt.role === 'video') {
-    const res = opt.height ? `${opt.height}p` : opt.label || 'Best';
-    const fps = opt.fps && opt.fps >= 50 ? `${Math.round(opt.fps)}` : '';
-    return [`${res}${fps}`, size].filter(Boolean).join(' · ');
+    const roundedFps = opt.fps && Number.isFinite(opt.fps) ? Math.round(opt.fps) : 0;
+    const fps = roundedFps > 0 && roundedFps !== 30 ? String(roundedFps) : '';
+    const res = opt.height ? `${opt.height}p${fps}` : opt.label || 'Best';
+    const codec = shortCodec(opt.codecs, 'video');
+    return [res, opt.hdr ? 'HDR' : '', codec, bitrate, size].filter(Boolean).join(' · ');
   }
   if (opt.role === 'audio') {
     const base = opt.label || 'Audio';
     const lang = opt.lang && !base.toLowerCase().includes(opt.lang.toLowerCase()) ? `${base} (${opt.lang})` : base;
-    return [lang, size].filter(Boolean).join(' · ');
+    const codec = shortCodec(opt.codecs, 'audio');
+    const showCodec =
+      codec &&
+      !lang.toLowerCase().includes(codec.toLowerCase()) &&
+      !(codec === 'AAC' && /\bm4a\b/i.test(lang));
+    return [lang, showCodec ? codec : '', bitrate, size].filter(Boolean).join(' · ');
   }
   const base = opt.label || opt.lang || 'Subtitles';
   return opt.lang && !base.toLowerCase().includes(opt.lang.toLowerCase()) ? `${base} (${opt.lang})` : base;
@@ -224,9 +289,23 @@ function mediaCardHtml(group: MediaGroup): string {
   else if (group.host) trackBits.push(group.host);
   const detailText = trackBits.join(' · ');
 
-  const dlLabel = group.drm ? 'DRM' : picked?.role === 'subtitles' ? 'Save' : t('download');
-  const dlDisabled = group.drm ? ' disabled title="Protected by DRM"' : '';
+  const dlLabel = group.drm ? 'DRM' : picked?.role === 'subtitles' ? 'Save' : tr('download', 'Download');
+  const disableReason = group.drm
+    ? 'Protected by DRM'
+    : !group.supported
+      ? group.unsupportedReason || 'Unsupported stream'
+      : !group.options.length
+        ? 'No downloadable options'
+        : '';
+  const dlDisabled = disableReason ? ` disabled title="${esc(disableReason)}"` : '';
   const singleOption = group.options.length <= 1;
+  const trackBadge =
+    group.hasVideo && !group.hasAudio
+      ? `<span class="pill-track is-muted" title="No audio track">${mutedIcon(11)}<span>No audio</span></span>`
+      : !group.hasVideo && group.hasAudio
+        ? `<span class="pill-track" title="Audio track">${icons.audio(11)}<span>Audio</span></span>`
+        : '';
+  const notice = group.unsupportedReason || group.error;
 
   return `<article class="media" data-group="${esc(group.id)}">
     <div class="thumb">${thumbHtml}${durBadge}</div>
@@ -237,10 +316,12 @@ function mediaCardHtml(group: MediaGroup): string {
       <div class="meta-row">
         <span class="pill-type">${esc(bucketLabel(group))}</span>
         ${group.drm ? '<span class="pill-drm">DRM</span>' : ''}
+        ${trackBadge}
         ${detailText ? `<span class="meta-detail tnum">${esc(detailText)}</span>` : ''}
       </div>
+      ${notice ? `<div class="media-notice${group.error && !group.unsupportedReason ? ' is-error' : ''}">${icons.alert(12)}<span>${esc(notice)}</span></div>` : ''}
       <div class="controls-row">
-        <select class="variant tnum" data-group="${esc(group.id)}" aria-label="${esc(t('quality'))}"${singleOption && group.options.length === 0 ? ' disabled' : ''}>
+        <select class="variant tnum" data-group="${esc(group.id)}" aria-label="${esc(tr('quality', 'Quality'))}"${singleOption && group.options.length === 0 ? ' disabled' : ''}>
           ${group.options.length ? renderOptionsHtml(group, picked) : '<option>Default</option>'}
         </select>
         <button type="button" class="btn primary sm dl-btn" data-act="media" data-group="${esc(group.id)}"${dlDisabled}>${icons.download(13)}${esc(dlLabel)}</button>
@@ -273,20 +354,20 @@ function renderShell(): void {
           <span class="filter-dot" id="filter-dot" hidden></span>
         </button>
         <span class="count-badge tnum" id="media-count">0</span>
-        <button type="button" id="clear-btn" class="btn ghost sm" data-act="clear" title="${esc(t('clearMediaHint'))}">${esc(t('clearMedia'))}</button>
+        <button type="button" id="clear-btn" class="btn ghost sm" data-act="clear" title="${esc(tr('clearMediaHint', 'Clear the list. Media the page plays next shows up again.'))}">${esc(tr('clearMedia', 'Clear'))}</button>
       </div>
       <div class="filter-panel" id="filter-panel" hidden></div>
       <div id="media-list-slot"></div>
     </section>
     <section class="grab" aria-label="Page collector">
-      <button type="button" class="btn" data-act="collect" data-mode="links">${icons.link(14)}${esc(t('allLinks'))}</button>
-      <button type="button" class="btn" data-act="collect" data-mode="images">${icons.image(14)}${esc(t('allImages'))}</button>
-      <button type="button" class="btn" data-act="collect" data-mode="videos">${icons.film(14)}${esc(t('allVideos'))}</button>
+      <button type="button" class="btn" data-act="collect" data-mode="links">${icons.link(14)}${esc(tr('allLinks', 'All links'))}</button>
+      <button type="button" class="btn" data-act="collect" data-mode="images">${icons.image(14)}${esc(tr('allImages', 'All images'))}</button>
+      <button type="button" class="btn" data-act="collect" data-mode="videos">${icons.film(14)}${esc(tr('allVideos', 'All videos'))}</button>
     </section>
     <footer class="foot">
-      <button type="button" class="btn ghost sm" data-act="open">${prismMark(15)}Open Prism Plus</button>
+      <button type="button" class="btn ghost sm" data-act="open">${prismMark(15)}${esc(tr('openPrism', 'Open Prism Plus'))}</button>
       <span class="spacer"></span>
-      <button type="button" class="btn ghost icon sm" data-act="options" title="${esc(t('options'))}" aria-label="${esc(t('options'))}">${icons.gear(15)}</button>
+      <button type="button" class="btn ghost icon sm" data-act="options" title="${esc(tr('options', 'Options'))}" aria-label="${esc(tr('options', 'Options'))}">${icons.gear(15)}</button>
     </footer>
     <div id="split-menu" class="split-menu" role="menu" hidden></div>
   `;
@@ -344,7 +425,7 @@ function renderHeader(): void {
     <span class="tile">${prismMark(20)}</span>
     <div class="brand">
       <span class="brand-title">Prism Plus</span>
-      <span class="brand-sub">${esc(host || t('downloadManager'))}</span>
+      <span class="brand-sub">${esc(host || tr('downloadManager', 'Download manager'))}</span>
     </div>
     ${connectionChipHtml(state.connection, state.appVersion)}
   `;
@@ -355,14 +436,18 @@ function renderToolbar(): void {
   if (!bar || !state) return;
   const st = state.state;
   const capturing = st.settings.captureEnabled && !st.paused;
-  const captureText = !st.settings.captureEnabled ? 'Capture disabled' : st.paused ? 'Capture paused' : 'Capture on';
+  const captureText = !st.settings.captureEnabled
+    ? tr('disabledInSettings', 'Capture disabled')
+    : st.paused
+      ? tr('capturePaused', 'Capture paused')
+      : tr('captureOn', 'Capture on');
   const host = hostOf(state.tabUrl);
   const canExclude = Boolean(host) && !isRestrictedUrl(state.tabUrl);
 
   bar.innerHTML = `
-    <label class="capture-pill" title="${esc(t('pauseCapture'))}">
+    <label class="capture-pill" title="${esc(tr('pauseCapture', 'Pause capture'))}">
       <span class="switch">
-        <input type="checkbox" id="capture" ${capturing ? 'checked' : ''} ${st.settings.captureEnabled ? '' : 'disabled'} aria-label="${esc(t('captureDownloads'))}" />
+        <input type="checkbox" id="capture" ${capturing ? 'checked' : ''} ${st.settings.captureEnabled ? '' : 'disabled'} aria-label="${esc(tr('captureDownloads', 'Capture downloads'))}" />
         <span></span>
       </span>
       <span class="capture-label${capturing ? '' : ' is-muted'}">${esc(captureText)}</span>
@@ -382,7 +467,7 @@ function renderToolbar(): void {
         ${icons.zap(14)}
       </button>
       <button type="button" class="btn icon sm tool-btn" data-act="rescan" id="rescan-btn"
-        title="Rescan page for media" aria-label="Rescan page">
+        title="${esc(tr('rescan', 'Rescan page for media'))}" aria-label="${esc(tr('rescan', 'Rescan page'))}">
         ${icons.refresh(14)}
       </button>
       <button type="button" class="btn icon sm tool-btn${state.compactPopup ? ' is-active' : ''}" data-act="toggle-compact"
@@ -504,13 +589,18 @@ function renderMediaList(): void {
   }
 
   if (base.length === 0) {
+    const canDownloadPage =
+      !state.siteExcluded &&
+      /^https?:/i.test(state.tabUrl) &&
+      state.connection.state === 'connected';
     slot.innerHTML = `<div class="empty">
       <div class="empty-ic">${icons.film(16)}</div>
-      <b>${esc(t('noMedia'))}</b>
+      <b>${esc(tr('noMedia', 'No media detected yet'))}</b>
       <p>Play a video or audio stream on the page, or run a scan.</p>
       <div class="empty-actions">
-        ${state.extensiveDetection ? '' : `<button type="button" class="btn primary sm" data-act="enable-extensive">${icons.zap(13)}Enable Extensive detection</button>`}
-        <button type="button" class="btn sm" data-act="rescan">${icons.refresh(13)}Rescan page</button>
+        ${canDownloadPage ? `<button type="button" class="btn primary sm" data-act="download-page">${icons.download(13)}Download page with Prism</button>` : ''}
+        ${state.extensiveDetection ? '' : `<button type="button" class="btn ${canDownloadPage ? '' : 'primary '}sm" data-act="enable-extensive">${icons.zap(13)}Enable Extensive detection</button>`}
+        <button type="button" class="btn sm" data-act="rescan">${icons.refresh(13)}${esc(tr('rescan', 'Rescan page'))}</button>
         ${state.hiddenIds.length ? `<button type="button" class="btn ghost sm" data-act="unhide-all">Show ${state.hiddenIds.length} hidden</button>` : ''}
       </div>
     </div>`;
@@ -587,6 +677,9 @@ function openSplitMenu(groupId: string, anchor: HTMLElement): void {
     items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="subtitles" data-group="${esc(group.id)}">${icons.subtitles(14)}<span>Download subtitles</span></button>`);
   }
   items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="copy" data-group="${esc(group.id)}">${icons.copy(14)}<span>Copy URL</span></button>`);
+  if (/^https?:/i.test(group.pageUrl)) {
+    items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="open-in-prism" data-group="${esc(group.id)}">${icons.external(14)}<span>Open in Prism (yt-dlp)</span></button>`);
+  }
   if (canDirectFallback) {
     items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="direct" data-group="${esc(group.id)}">${icons.download(14)}<span>Direct browser download</span></button>`);
   }
@@ -682,7 +775,15 @@ async function dispatchGroupDownload(
     ...(overrides ? { overrides } : {}),
   });
   if (r?.ok) toast(overrides?.directFallback ? 'Started browser download' : 'Sent to Prism Plus');
-  return r ?? { ok: false, error: t('extensionRestarting') };
+  return r ?? { ok: false, error: tr('extensionRestarting', 'Prism extension is restarting — try again') };
+}
+
+function cancelPendingClear(): void {
+  if (!pendingClear) return;
+  clearTimeout(pendingClear.timer);
+  if (state) state.groups = pendingClear.groups;
+  pendingClear = null;
+  dismissToast();
 }
 
 function flushPendingClear(): void {
@@ -770,10 +871,25 @@ async function act(el: HTMLElement): Promise<void> {
         const group = state.groups.find((g) => g.id === gid);
         const option = group ? chosenOptionFor(group) : undefined;
         if (!group || !option) {
-          r = { ok: false, error: t('mediaGone') };
+          r = { ok: false, error: tr('mediaGone', 'media item is gone (page navigated?)') };
           break;
         }
         r = await dispatchGroupDownload(group, option);
+        break;
+      }
+      case 'download-page': {
+        if (IS_DEMO) {
+          r = { ok: true };
+          toast('Sent page to Prism Plus');
+        } else {
+          r = await sendInternal<ActionResult>({
+            kind: 'downloadPageWithPrism',
+            tabId: state.tabId,
+            pageUrl: state.tabUrl,
+            title: state.pageTitle,
+          });
+          if (r?.ok) toast('Sent page to Prism Plus');
+        }
         break;
       }
       case 'toggle-exclude': {
@@ -824,6 +940,7 @@ async function act(el: HTMLElement): Promise<void> {
         break;
       }
       case 'rescan': {
+        cancelPendingClear();
         const btn = document.getElementById('rescan-btn');
         btn?.classList.add('is-spin');
         if (IS_DEMO) {
@@ -857,14 +974,20 @@ async function act(el: HTMLElement): Promise<void> {
           r = await sendInternal<ActionResult>({ kind: 'collect', tabId, mode });
         }
         if (r?.ok) {
-          toast(r.count === 1 ? t('sentOne') : r.count ? t('sentMany', String(r.count)) : t('nothingFound'));
+          toast(
+            r.count === 1
+              ? tr('sentOne', 'Sent 1 item to Prism')
+              : r.count
+                ? tr('sentMany', `Sent ${r.count} items to Prism`, String(r.count))
+                : tr('nothingFound', 'Nothing found on this page'),
+          );
         }
         break;
       }
       case 'open':
       case 'launch': {
         if (IS_DEMO) {
-          state.connection = { state: 'connected', appVersion: '1.4.1' };
+          state.connection = { state: 'connected', appVersion: '1.4.3' };
           renderHeader();
           renderAlert();
           r = { ok: true };
@@ -884,8 +1007,8 @@ async function act(el: HTMLElement): Promise<void> {
         break;
       }
     }
-    if (r && !r.ok) toast(r.error ?? t('somethingWentWrong'), { bad: true });
-    else if (!r) toast(t('extensionRestarting'), { bad: true });
+    if (r && !r.ok) toast(r.error ?? tr('somethingWentWrong', 'Something went wrong'), { bad: true });
+    else if (!r) toast(tr('extensionRestarting', 'Prism extension is restarting — try again'), { bad: true });
   } finally {
     busy = false;
     if (el instanceof HTMLButtonElement) el.disabled = false;
@@ -908,7 +1031,7 @@ async function handleMenuAction(item: HTMLElement): Promise<void> {
       const audioOpt = group.options.find((o) => o.role === 'audio') ?? picked;
       if (audioOpt) {
         const r = await dispatchGroupDownload(group, audioOpt, { audioOnly: true });
-        if (!r.ok) toast(r.error ?? t('somethingWentWrong'), { bad: true });
+        if (!r.ok) toast(r.error ?? tr('somethingWentWrong', 'Something went wrong'), { bad: true });
       }
       break;
     }
@@ -918,7 +1041,7 @@ async function handleMenuAction(item: HTMLElement): Promise<void> {
         group.options.find((o) => o.role === 'subtitles');
       if (subOpt) {
         const r = await dispatchGroupDownload(group, subOpt);
-        if (!r.ok) toast(r.error ?? t('somethingWentWrong'), { bad: true });
+        if (!r.ok) toast(r.error ?? tr('somethingWentWrong', 'Something went wrong'), { bad: true });
       }
       break;
     }
@@ -932,24 +1055,39 @@ async function handleMenuAction(item: HTMLElement): Promise<void> {
       }
       break;
     }
+    case 'open-in-prism': {
+      if (IS_DEMO) {
+        toast('Sent page to Prism Plus');
+        break;
+      }
+      const r = await sendInternal<ActionResult>({
+        kind: 'downloadPageWithPrism',
+        tabId: state.tabId,
+        pageUrl: group.pageUrl,
+        title: group.title,
+      });
+      if (r?.ok) toast('Sent page to Prism Plus');
+      else toast(r?.error ?? tr('somethingWentWrong', 'Something went wrong'), { bad: true });
+      break;
+    }
     case 'direct': {
       if (picked) {
         const r = await dispatchGroupDownload(group, picked, { directFallback: true });
-        if (!r.ok) toast(r.error ?? t('somethingWentWrong'), { bad: true });
+        if (!r.ok) toast(r.error ?? tr('somethingWentWrong', 'Something went wrong'), { bad: true });
       }
       break;
     }
     case 'hide': {
       if (!state.hiddenIds.includes(group.id)) state.hiddenIds = [...state.hiddenIds, group.id];
-      if (!IS_DEMO) void sendInternal({ kind: 'hideGroup', tabId, groupId: group.id });
+      if (!IS_DEMO) void sendInternal({ kind: 'hideGroup', tabId: state.tabId, groupId: group.id });
       renderMediaList();
       toast('Item hidden', {
         undoLabel: 'Undo',
         durationMs: 3200,
         onUndo: () => {
           if (!state) return;
-          state.hiddenIds = [];
-          if (!IS_DEMO) void sendInternal({ kind: 'unhideAllGroups', tabId });
+          state.hiddenIds = state.hiddenIds.filter((id) => id !== group.id);
+          if (!IS_DEMO) void sendInternal({ kind: 'unhideGroup', tabId: state.tabId, groupId: group.id });
           renderMediaList();
         },
       });
@@ -1049,104 +1187,41 @@ function svgThumb(label: string, accent: string): string {
 function buildDemoState(): PopupGroupsState {
   const now = Date.now();
   const base = defaultState();
-  base.appVersion = '1.4.1';
-  const groups = groupDetections([
-    {
-      id: 'demo-yt',
-      tabId: 1,
-      url: 'https://www.youtube.com/watch?v=uxpDa-c-4Mc',
-      kind: 'direct',
-      origin: 'page',
-      pageUrl: 'https://www.youtube.com/watch?v=uxpDa-c-4Mc',
-      pageTitle: 'Charge — Blender Open Movie (4K) - YouTube',
-      host: 'youtube.com',
-      title: 'Charge — Blender Open Movie (4K)',
-      thumbnail: svgThumb('4K HDR', '#f4f4f5'),
-      duration: 214,
-      width: 3840,
-      height: 2160,
-      qualityHeights: [2160, 1440, 1080, 720, 480, 360],
-      youtube: true,
-      hasAudio: true,
-      discoveredAt: now - 30_000,
-      lastSeenAt: now - 1000,
+  base.appVersion = '1.4.3';
+  const ytDemoDetection: DetectedMedia = {
+    id: 'demo-yt',
+    tabId: 1,
+    url: 'https://www.youtube.com/watch?v=uxpDa-c-4Mc',
+    kind: 'direct',
+    origin: 'page',
+    pageUrl: 'https://www.youtube.com/watch?v=uxpDa-c-4Mc',
+    pageTitle: 'Charge — Blender Open Movie (4K) - YouTube',
+    host: 'youtube.com',
+    title: 'Charge — Blender Open Movie (4K)',
+    thumbnail: svgThumb('4K HDR', '#f4f4f5'),
+    duration: 214,
+    width: 3840,
+    height: 2160,
+    qualityHeights: [2160, 1080, 720],
+    youtubeFormats: [
+      { height: 2160, width: 3840, fps: 60, vcodec: 'AV1', container: 'WEBM', size: 422 * 1024 * 1024, estimatedSize: true },
+      { height: 1080, width: 1920, fps: 30, vcodec: 'H.264', container: 'MP4', size: 159 * 1024 * 1024, estimatedSize: true },
+      { height: 720, width: 1280, fps: 30, vcodec: 'H.264', container: 'MP4', size: 88 * 1024 * 1024, estimatedSize: true },
+    ],
+    youtubeAudio: {
+      m4aSize: 13 * 1024 * 1024,
+      mp3EstSize: 19 * 1024 * 1024,
+      estimatedSize: true,
     },
-    {
-      id: 'demo-hls',
-      tabId: 1,
-      url: 'https://cdn.twitch.tv/live/finals/master.m3u8',
-      kind: 'hls',
-      origin: 'network',
-      pageUrl: 'https://www.twitch.tv/esl_finals',
-      pageTitle: 'Grand Finals — Main Broadcast',
-      host: 'twitch.tv',
-      title: 'Grand Finals — Main Broadcast (60fps)',
-      thumbnail: svgThumb('HLS', '#22c55e'),
-      duration: 3420,
-      hasAudio: true,
-      hls: {
-        masterUrl: 'https://cdn.twitch.tv/live/finals/master.m3u8',
-        variants: [
-          { url: 'https://cdn.twitch.tv/live/finals/1080p60.m3u8', bandwidth: 6_200_000, width: 1920, height: 1080, fps: 60 },
-          { url: 'https://cdn.twitch.tv/live/finals/720p60.m3u8', bandwidth: 3_100_000, width: 1280, height: 720, fps: 60 },
-          { url: 'https://cdn.twitch.tv/live/finals/480p.m3u8', bandwidth: 1_400_000, width: 854, height: 480, fps: 30 },
-        ],
-        audio: [
-          { url: 'https://cdn.twitch.tv/live/finals/audio-en.m3u8', name: 'English (Source)', lang: 'en', type: 'audio', isDefault: true },
-        ],
-        subtitles: [
-          { url: 'https://cdn.twitch.tv/live/finals/subs-en.vtt', name: 'English CC', lang: 'en', type: 'subtitles', isDefault: true },
-          { url: 'https://cdn.twitch.tv/live/finals/subs-ja.vtt', name: 'Japanese', lang: 'ja', type: 'subtitles' },
-        ],
-        duration: 3420,
-      },
-      discoveredAt: now - 20_000,
-      lastSeenAt: now - 2000,
-    },
-    {
-      id: 'demo-mp4',
-      tabId: 1,
-      url: 'https://assets.example.com/releases/product-demo-1080p.mp4',
-      kind: 'direct',
-      origin: 'network',
-      pageUrl: 'https://example.com/showcase',
-      pageTitle: 'Product Showcase',
-      host: 'example.com',
-      title: 'product-demo-1080p.mp4',
-      thumbnail: svgThumb('MP4', '#a1a1aa'),
-      contentType: 'video/mp4',
-      size: 50_960_793,
-      duration: 92,
-      width: 1920,
-      height: 1080,
-      hasAudio: true,
-      discoveredAt: now - 15_000,
-      lastSeenAt: now - 3000,
-    },
-    {
-      id: 'demo-noise',
-      tabId: 1,
-      url: 'https://assets.example.com/hero-loop-ambient.mp4',
-      kind: 'direct',
-      origin: 'media-element',
-      pageUrl: 'https://example.com/showcase',
-      pageTitle: 'Product Showcase',
-      host: 'example.com',
-      title: 'hero-loop-ambient.mp4',
-      contentType: 'video/mp4',
-      size: 420_000,
-      duration: 4,
-      width: 1280,
-      height: 720,
-      hasAudio: false,
-      ambientLoop: true,
-      discoveredAt: now - 10_000,
-      lastSeenAt: now - 4000,
-    },
-  ]);
+    youtube: true,
+    hasAudio: true,
+    supported: true,
+    discoveredAt: now - 30_000,
+    lastSeenAt: now - 1000,
+  };
 
   // Override youtube grouping quirk in demo mode so all 4 sample cards show simultaneously!
-  const allGroups = groupDetections([
+  const otherDemoDetections: DetectedMedia[] = [
     {
       id: 'demo-hls',
       tabId: 1,
@@ -1160,6 +1235,7 @@ function buildDemoState(): PopupGroupsState {
       thumbnail: svgThumb('HLS', '#22c55e'),
       duration: 3420,
       hasAudio: true,
+      supported: true,
       hls: {
         masterUrl: 'https://cdn.twitch.tv/live/finals/master.m3u8',
         variants: [
@@ -1196,6 +1272,7 @@ function buildDemoState(): PopupGroupsState {
       width: 1920,
       height: 1080,
       hasAudio: true,
+      supported: true,
       discoveredAt: now - 15_000,
       lastSeenAt: now - 3000,
     },
@@ -1216,12 +1293,13 @@ function buildDemoState(): PopupGroupsState {
       height: 720,
       hasAudio: false,
       ambientLoop: true,
+      supported: true,
       discoveredAt: now - 10_000,
       lastSeenAt: now - 4000,
     },
-  ]);
+  ];
 
-  const combined = [...groups, ...allGroups];
+  const combined = [...groupDetections([ytDemoDetection]), ...groupDetections(otherDemoDetections)];
   const offlineDemo = new URLSearchParams(location.search).get('offline') === '1';
 
   return {
@@ -1236,8 +1314,8 @@ function buildDemoState(): PopupGroupsState {
     state: base,
     connection: offlineDemo
       ? { state: 'app_down', error: 'Native host unreachable' }
-      : { state: 'connected', appVersion: '1.4.1' },
-    appVersion: '1.4.1',
+      : { state: 'connected', appVersion: '1.4.3' },
+    appVersion: '1.4.3',
   };
 }
 

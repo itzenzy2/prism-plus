@@ -371,5 +371,23 @@
   },
   "quality": {
     "message": "画質"
+  },
+  "extensiveDetection": {
+    "message": "拡張メディア検出"
+  },
+  "extensiveDetectionHint": {
+    "message": "ページのメインワールドで fetch、XHR、MediaSource ストリームを詳しく検出します。"
+  },
+  "compactPopup": {
+    "message": "コンパクト表示"
+  },
+  "compactPopupHint": {
+    "message": "ポップアップのメディア一覧を狭い余白と小さいサムネイルで表示します。"
+  },
+  "videoMinDurationSecs": {
+    "message": "最小動画時間（秒）"
+  },
+  "videoMinDurationSecsHint": {
+    "message": "これより短い動画にはページ上のフローティングボタンを表示しません。0 は制限なしです。"
   }
 }

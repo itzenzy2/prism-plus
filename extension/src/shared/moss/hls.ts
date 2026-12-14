@@ -141,6 +141,7 @@ export function parseHlsMaster(text: string, baseUrl: string): HlsInfo {
           const res = parseResolution(a.RESOLUTION);
           variants.push({
             url,
+            rawIndex: variants.length,
             bandwidth: toNumber(a.BANDWIDTH) ?? toNumber(a['AVERAGE-BANDWIDTH']),
             width: res.width,
             height: res.height,

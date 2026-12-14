@@ -220,6 +220,23 @@ video/1080.m3u8
     });
   });
 
+  it('preserves rawIndex matching original master playlist order when sorting ascending variants', () => {
+    const ascendingMaster = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+video/360.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720
+video/720.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080
+video/1080.m3u8
+`;
+    const info = parseHlsMaster(ascendingMaster, 'https://cdn.test/hls/master.m3u8');
+    expect(info.variants.map((v) => ({ height: v.height, rawIndex: v.rawIndex }))).toEqual([
+      { height: 1080, rawIndex: 2 },
+      { height: 720, rawIndex: 1 },
+      { height: 360, rawIndex: 0 },
+    ]);
+  });
+
   it('detects FairPlay / SAMPLE-AES DRM on master and media playlists', () => {
     const drmMaster = master.replace(
       '#EXT-X-VERSION:6',
@@ -408,6 +425,23 @@ describe('DASH parsing', () => {
     expect(info.audio[0]?.baseUrl).toBe('https://cdn.test/path/audio.mp4');
     expect(dashSegments(info.audio[0]!, 10)).toEqual([]);
   });
+
+  it('sets rawIndex matching raw MPD video representation order when sorting ascending representations', () => {
+    const ascendingMpd = `<MPD type="static" mediaPresentationDuration="PT10S">
+      <Period>
+        <AdaptationSet contentType="video" mimeType="video/mp4">
+          <SegmentTemplate timescale="1" duration="5" media="$RepresentationID$/$Number$.m4s"/>
+          <Representation id="v360" bandwidth="800000" width="640" height="360"/>
+          <Representation id="v1080" bandwidth="4000000" width="1920" height="1080"/>
+        </AdaptationSet>
+      </Period>
+    </MPD>`;
+    const info = parseDashManifest(ascendingMpd, 'https://cdn.test/manifest.mpd');
+    expect(info.video.map((v) => ({ id: v.id, height: v.height, rawIndex: v.rawIndex }))).toEqual([
+      { id: 'v1080', height: 1080, rawIndex: 1 },
+      { id: 'v360', height: 360, rawIndex: 0 },
+    ]);
+  });
 });
 
 /* =========================== MP4 & WebM Probes ========================== */
@@ -531,6 +565,7 @@ describe('YouTube helpers', () => {
       true,
     );
     expect(isYouTubeMediaUrl('https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg')).toBe(true);
+    expect(isYouTubeMediaUrl('https://www.youtube.com/api/timedtext?v=abc')).toBe(true);
     expect(isYouTubeMediaUrl('https://cdn.example.com/video.mp4')).toBe(false);
   });
 
@@ -576,6 +611,10 @@ describe('Classification, dedupe, grouping, noise & filtering', () => {
 
     expect(classifyUrl('https://cdn.test/master.m3u8').kind).toBe('hls');
     expect(classifyContentType('application/dash+xml')).toBe('dash');
+    expect(classifyUrl('https://site.com/watch/clip.mp4', 'text/html; charset=utf-8').kind).toBeUndefined();
+    expect(classifyUrl('https://site.com/watch/clip.mp4', 'application/json').kind).toBeUndefined();
+    expect(classifyUrl('https://site.com/watch/clip.mp4', 'image/png').kind).toBeUndefined();
+    expect(classifyUrl('https://site.com/watch/clip.mp4', 'video/mp4').kind).toBe('direct');
     expect(heightFromUrl('https://cdn.test/720p/clip.mp4')).toBe(720);
     expect(heightFromUrl('https://cdn.test/clip.mp4?quality=1080p')).toBe(1080);
   });
@@ -717,8 +756,145 @@ describe('Classification, dedupe, grouping, noise & filtering', () => {
     ]);
     expect(groups).toHaveLength(1);
     expect(groups[0]?.primary.id).toBe('yt-main');
-    expect(groups[0]?.options.map((o) => o.height)).toEqual([2160, 1440, 1080, 720, 480, 360, 240, 144]);
+    expect(groups[0]?.options.filter((o) => o.role === 'video').map((o) => o.height)).toEqual([
+      2160, 1440, 1080, 720, 480, 360, 240, 144,
+    ]);
+    expect(groups[0]?.options.filter((o) => o.role === 'audio').map((o) => o.formatId)).toEqual(['a-m4a', 'a-mp3']);
     expect(groups[0]?.options.find((o) => o.isDefault)?.height).toBe(1080);
+  });
+
+  it('emits rich YouTube options with sizes, codecs, fps, HDR, and audio sizes from youtubeFormats + youtubeAudio', () => {
+    const groups = groupDetections([
+      media({
+        id: 'yt-rich',
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        title: 'Rich YT',
+        duration: 213,
+        height: 1080,
+        youtube: true,
+        youtubeFormats: [
+          { height: 2160, fps: 60, hdr: true, vcodec: 'VP9', size: 320_000_000, estimatedSize: false },
+          { height: 1080, fps: 30, vcodec: 'H.264', size: 65_000_000, estimatedSize: false },
+        ],
+        youtubeAudio: {
+          m4aSize: 3_400_000,
+          mp3EstSize: 5_112_000,
+          estimatedSize: false,
+        },
+      }),
+    ]);
+    expect(groups).toHaveLength(1);
+    const opts = groups[0]!.options;
+    expect(opts).toHaveLength(4);
+    expect(opts[0]).toMatchObject({
+      role: 'video',
+      height: 2160,
+      fps: 60,
+      hdr: true,
+      codecs: 'VP9',
+      size: 320_000_000,
+      formatId: 'v2160p60-hdr',
+      isDefault: false,
+    });
+    expect(opts[1]).toMatchObject({
+      role: 'video',
+      height: 1080,
+      fps: 30,
+      codecs: 'H.264',
+      size: 65_000_000,
+      formatId: 'v1080p',
+      isDefault: true,
+    });
+    expect(opts[2]).toMatchObject({
+      role: 'audio',
+      label: 'Audio · M4A',
+      formatId: 'a-m4a',
+      size: 3_400_000,
+    });
+    expect(opts[3]).toMatchObject({
+      role: 'audio',
+      label: 'Audio · MP3',
+      formatId: 'a-mp3',
+      size: 5_112_000,
+    });
+  });
+
+  it('emits exact Prism formatIds, labels, details, and sizes when probedFormats is populated', () => {
+    const groups = groupDetections([
+      media({
+        id: 'yt-probed',
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        title: 'Probed YT',
+        height: 1080,
+        youtube: true,
+        probedFormats: [
+          {
+            id: '137+140',
+            label: '1080p · H.264',
+            note: 'MP4 · 64.2 MB',
+            kind: 'video',
+            height: 1080,
+            fps: 30,
+            codecs: 'H.264',
+            size: 67_318_579,
+            estimatedSize: false,
+          },
+          {
+            id: 'a-m4a',
+            label: 'Audio · M4A',
+            note: 'M4A · ~3.4 MB',
+            kind: 'audio',
+            codecs: 'AAC',
+            size: 3_565_158,
+            estimatedSize: true,
+          },
+        ],
+      }),
+    ]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.options).toEqual([
+      expect.objectContaining({
+        role: 'video',
+        formatId: '137+140',
+        label: '1080p · H.264',
+        detail: 'MP4 · 64.2 MB',
+        size: 67_318_579,
+        isDefault: true,
+      }),
+      expect.objectContaining({
+        role: 'audio',
+        formatId: 'a-m4a',
+        label: 'Audio · M4A',
+        detail: 'M4A · ~3.4 MB',
+        size: 3_565_158,
+      }),
+    ]);
+  });
+
+  it('marks standalone blob MSE detections unsupported with empty options and suppresses them when real video exists', () => {
+    const blob = media({
+      id: 'blob-1',
+      kind: 'blob',
+      url: 'blob:prism-mse:https://site.test/abc',
+      supported: false,
+      unsupportedReason: 'MSE blob placeholder',
+    });
+    const standalone = groupDetections([blob]);
+    expect(standalone).toHaveLength(1);
+    expect(standalone[0]?.supported).toBe(false);
+    expect(standalone[0]?.options).toEqual([]);
+
+    const withReal = groupDetections([
+      blob,
+      media({
+        id: 'real-hls',
+        kind: 'hls',
+        url: 'https://cdn.test/master.m3u8',
+        hls: { masterUrl: 'https://cdn.test/master.m3u8', variants: [hlsVariant(720)], audio: [], subtitles: [] },
+      }),
+    ]);
+    expect(withReal).toHaveLength(1);
+    expect(withReal[0]?.primary.id).toBe('real-hls');
   });
 
   it('formats bytes, durations, and resolutions cleanly', () => {

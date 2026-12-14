@@ -108,6 +108,44 @@ function broadcastHookConfig(extensive: boolean): void {
   }
 }
 
+function reportMediaElement(el: HTMLMediaElement): void {
+  try {
+    const src = el.currentSrc || el.src || el.querySelector('source')?.src || '';
+    if (!src) return;
+    const isVideo = el.tagName === 'VIDEO';
+    const video = isVideo ? (el as HTMLVideoElement) : null;
+    sendBg({
+      kind: 'pageEvent',
+      event: {
+        kind: 'media',
+        url: src.slice(0, 30_000),
+        width: video?.videoWidth || undefined,
+        height: video?.videoHeight || undefined,
+        duration: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : undefined,
+        poster: video?.poster ? video.poster.slice(0, 30_000) : undefined,
+        isBlob: src.startsWith('blob:'),
+        muted: el.muted,
+        loop: el.loop,
+        autoplay: el.autoplay,
+        frameUrl: location.href,
+      },
+      pageUrl: location.href,
+    });
+  } catch {
+    /* ignore */
+  }
+}
+
+function scanPassiveMedia(): void {
+  try {
+    document.querySelectorAll('video, audio').forEach((el) => {
+      if (el instanceof HTMLMediaElement) reportMediaElement(el);
+    });
+  } catch {
+    /* ignore */
+  }
+}
+
 function installBridge(): void {
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
@@ -118,20 +156,15 @@ function installBridge(): void {
     sendBg({ kind: 'pageEvent', event: sanitized, pageUrl: location.href });
   });
 
-  try {
-    const history = window.history;
-    for (const method of ['pushState', 'replaceState'] as const) {
-      const original = history[method].bind(history);
-      (history as unknown as Record<string, unknown>)[method] = function prismHistory(this: History, ...args: unknown[]) {
-        const result = (original as (...a: unknown[]) => unknown).apply(this, args);
-        scheduleMeta();
-        return result;
-      };
-    }
-    window.addEventListener('popstate', scheduleMeta);
-  } catch {
-    /* frozen history */
-  }
+  // Zero-overhead passive capture listeners for `<video>`/`<audio>` dimensions, duration & ambient loops
+  // (works even when Extensive detection / MAIN-world `hooks.js` is disabled).
+  const onMediaEvent = (event: Event): void => {
+    if (event.target instanceof HTMLMediaElement) reportMediaElement(event.target);
+  };
+  document.addEventListener('loadedmetadata', onMediaEvent, true);
+  document.addEventListener('play', onMediaEvent, true);
+
+  window.addEventListener('popstate', scheduleMeta);
   document.addEventListener('yt-navigate-finish', scheduleMeta);
   const nav = (window as unknown as { navigation?: EventTarget }).navigation;
   nav?.addEventListener('navigatesuccess', scheduleMeta);
@@ -173,10 +206,21 @@ if (!window.__prismContentLoaded) {
   api.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes[STATE_KEY]) apply(changes[STATE_KEY].newValue);
   });
-  api.runtime.onMessage.addListener((msg: { kind?: string; extensive?: boolean } | undefined, _sender, sendResponse) => {
+  api.runtime.onMessage.addListener((msg: { kind?: string; extensive?: boolean; pageUrl?: string } | undefined, _sender, sendResponse) => {
     if (msg?.kind === 'setExtensive') {
       const excluded = isExcluded([location.href], lastState.settings.excludedSites);
       broadcastHookConfig(Boolean(msg.extensive) && !excluded);
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (msg?.kind === 'rescanMedia') {
+      scanPassiveMedia();
+      sendMeta();
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (msg?.kind === 'videoOptionsReady' && msg.pageUrl) {
+      button.onOptionsReady(msg.pageUrl);
       sendResponse({ ok: true });
       return false;
     }

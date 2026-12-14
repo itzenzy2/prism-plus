@@ -1,37 +1,55 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MediaItem } from '../src/shared/media';
+import { parseHlsMaster, type DetectedMedia } from '../src/shared/moss';
 
 // Instagram and JioHotstar locked accounts after the video button sent their session to yt-dlp
 // on its own. No probe for an excluded or account-locking site may read the cookie store.
 const getAll = vi.fn(async () => [{ name: 'sessionid', value: 's1', path: '/' }]);
+const sendMessage = vi.fn(async () => undefined);
 (globalThis as unknown as { chrome: unknown }).chrome = {
   runtime: { getManifest: () => ({ version: '0.0.0' }) },
   storage: { local: { get: async () => ({}), set: async () => {} }, onChanged: { addListener: () => {} } },
   cookies: { getAll, getAllCookieStores: async () => [] },
+  tabs: { sendMessage },
 };
 
-const request = vi.fn(async (_msg: { type: string; cookies?: string }) => ({ formats: [{ id: '720p', label: '720p', kind: 'video' }] }));
+const request = vi.fn(async (_msg: { type: string; cookies?: string }, _opts?: unknown) => ({
+  title: 'Probed Title',
+  formats: [
+    { id: 'v1080p', label: '1080p · H.264', note: 'MP4 · ~42 MB', kind: 'video' },
+    { id: 'a-m4a', label: 'Audio · M4A', note: 'M4A · ~3.2 MB', kind: 'audio' },
+  ],
+}));
 let media: MediaItem[] = [];
+let detected: DetectedMedia[] = [];
 const settings = { videoSites: ['youtube.com', 'instagram.com', 'facebook.com'], excludedSites: ['bank.example'] };
-vi.mock('../src/background/native', () => ({ native: { request: (msg: { type: string }) => request(msg) } }));
-vi.mock('../src/background/state', () => ({ getState: async () => ({ settings }) }));
+vi.mock('../src/background/native', () => ({ native: { request: (msg: { type: string }, opts?: unknown) => request(msg, opts) } }));
+vi.mock('../src/background/state', () => ({
+  getState: async () => ({ settings }),
+  getConnection: () => ({ state: 'connected' }),
+}));
 vi.mock('../src/background/sniffer', () => ({
   getTabMedia: async () => media,
-  getTabDetected: async () => [],
+  getTabDetected: async () => detected,
   refreshTabYouTube: async () => {},
+  setTabYouTubeProbedFormats: vi.fn(async () => {}),
 }));
 
-const { videoOptions } = await import('../src/background/video');
+const { clearYouTubeProbeCache, videoOptions } = await import('../src/background/video');
 const { cookieHeaderFor } = await import('../src/background/context');
 
 const dash = (url: string, pageUrl: string): MediaItem => ({ key: url, url, kind: 'dash', streamKind: 'dash', name: 'master.mpd', frameUrl: pageUrl, ts: 0 } as MediaItem);
+const hls = (url: string, pageUrl: string): MediaItem => ({ key: url, url, kind: 'hls', streamKind: 'hls', name: 'master.m3u8', frameUrl: pageUrl, ts: 0 } as MediaItem);
 const tab = (url: string) => ({ id: 1, url, incognito: false }) as chrome.tabs.Tab;
 const ask = (url: string) => videoOptions({ pageUrl: url, title: 't' }, tab(url));
 
 beforeEach(() => {
   getAll.mockClear();
   request.mockClear();
+  sendMessage.mockClear();
+  clearYouTubeProbeCache();
   media = [];
+  detected = [];
 });
 
 describe('video button probes', () => {
@@ -68,12 +86,115 @@ describe('video button probes', () => {
     expect(await cookieHeaderFor('https://www.example.com/a.mp4', false)).toBe('sessionid=s1');
   });
 
-  it('returns instant YouTube ladder + audio options without calling probeVideo', async () => {
-    const res = await ask('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+  it('returns instant YouTube formats/ladder + audio while warming probeVideo, then returns exact warm probe options at 0 ms', async () => {
+    // 1) Without youtubeFormats populated: falls back to quality ladder + audio while warming probeVideo in background.
+    const ladderRes = await ask('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    expect(ladderRes.source).toBe('probe');
+    expect(ladderRes.options.some((o) => o.formatId === 'v1080p' && o.maxHeight === 1080)).toBe(true);
+    expect(ladderRes.options.some((o) => o.formatId === 'a-m4a' && o.audioOnly)).toBe(true);
+    expect(ladderRes.options.some((o) => o.formatId === 'a-mp3' && o.audioOnly)).toBe(true);
+
+    // Flush background warmYouTubeProbe microtasks.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]![0]).toMatchObject({
+      type: 'probeVideo',
+      pageUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      cookies: 'sessionid=s1',
+    });
+
+    // 2) Once warm, videoOptions returns exact probeVideo options immediately with probing: false and no extra RPC.
+    const warmRes = await ask('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    expect(warmRes.source).toBe('probe');
+    expect(warmRes.probing).toBe(false);
+    expect(warmRes.title).toBe('Probed Title');
+    expect(warmRes.options).toEqual([
+      { id: 'fmt:v1080p', label: '1080p · H.264', detail: 'MP4 · ~42 MB', group: 'video', formatId: 'v1080p' },
+      { id: 'fmt:a-m4a', label: 'Audio · M4A', detail: 'M4A · ~3.2 MB', group: 'audio', formatId: 'a-m4a' },
+    ]);
+    expect(request).toHaveBeenCalledTimes(1);
+
+    // 3) With youtubeFormats + youtubeAudio on a cold video: returns rich formats/sizes immediately.
+    clearYouTubeProbeCache();
+    request.mockClear();
+    detected = [
+      {
+        id: 'yt-rich',
+        tabId: 1,
+        url: 'https://www.youtube.com/watch?v=abcdefghijk',
+        kind: 'direct',
+        origin: 'page',
+        pageUrl: 'https://www.youtube.com/watch?v=abcdefghijk',
+        pageTitle: 'Rich Video',
+        host: 'youtube.com',
+        title: 'Rich Video',
+        youtube: true,
+        duration: 120,
+        youtubeFormats: [
+          { height: 2160, fps: 60, hdr: true, vcodec: 'VP9', container: 'MP4', size: 200_000_000, estimatedSize: false },
+        ],
+        youtubeAudio: { m4aSize: 2_000_000, mp3EstSize: 2_880_000, estimatedSize: false },
+        discoveredAt: 1,
+        lastSeenAt: 1,
+      },
+    ];
+    const richRes = await ask('https://www.youtube.com/watch?v=abcdefghijk');
+    expect(richRes.source).toBe('probe');
+    expect(richRes.options[0]).toMatchObject({
+      formatId: 'v2160p60-hdr',
+      label: '2160p60 · HDR · VP9',
+      maxHeight: 2160,
+    });
+    expect(richRes.options[1]).toMatchObject({ formatId: 'a-m4a', audioOnly: true });
+    expect(richRes.options[2]).toMatchObject({ formatId: 'a-mp3', audioOnly: true });
+  });
+
+  it('uses already-parsed Moss variants in expandStream without calling probeStream', async () => {
+    const masterUrl = 'https://cdn.example.com/hls/master.m3u8';
+    const masterText = `#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="audio/en.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",DEFAULT=YES,URI="subs/en.vtt"
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO="aud",SUBTITLES="subs"
+video/360.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,AUDIO="aud",SUBTITLES="subs"
+video/1080.m3u8
+`;
+    const parsedHls = parseHlsMaster(masterText, masterUrl);
+    media = [hls(masterUrl, 'https://example.com/watch')];
+    detected = [
+      {
+        id: 'hls-1',
+        tabId: 1,
+        url: masterUrl,
+        kind: 'hls',
+        origin: 'network',
+        pageUrl: 'https://example.com/watch',
+        pageTitle: 'Watch',
+        host: 'example.com',
+        hls: parsedHls,
+        duration: 60,
+        supported: true,
+        discoveredAt: 1,
+        lastSeenAt: 1,
+      },
+    ];
+    const res = await ask('https://example.com/watch');
     expect(request).not.toHaveBeenCalled();
-    expect(res.source).toBe('probe');
-    expect(res.options.some((o) => o.formatId === 'v1080p' && o.maxHeight === 1080)).toBe(true);
-    expect(res.options.some((o) => o.formatId === 'a-m4a' && o.audioOnly)).toBe(true);
-    expect(res.options.some((o) => o.formatId === 'a-mp3' && o.audioOnly)).toBe(true);
+    expect(res.source).toBe('sniffed');
+    expect(res.options).toHaveLength(3);
+    expect(res.options[0]).toMatchObject({
+      label: '1080p',
+      maxHeight: 1080,
+      stream: expect.objectContaining({ url: masterUrl, variantIndex: 1 }),
+    });
+    expect(res.options[1]).toMatchObject({
+      label: '360p',
+      maxHeight: 360,
+      stream: expect.objectContaining({ url: masterUrl, variantIndex: 0 }),
+    });
+    expect(res.options[2]).toMatchObject({
+      label: 'Subtitles · English',
+      subtitleUrl: 'https://cdn.example.com/hls/subs/en.vtt',
+    });
   });
 });

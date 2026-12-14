@@ -8,6 +8,8 @@
  * the detector and grouping code stay deterministic and testable.
  */
 
+import type { YouTubeAudioInfo, YouTubeFormatInfo } from './types';
+
 /** Heights offered in the quality dropdown, highest first. yt-dlp resolves the
  *  nearest available format for the requested ceiling. */
 export const YOUTUBE_QUALITY_HEIGHTS = [4320, 2160, 1440, 1080, 720, 480, 360, 240, 144];
@@ -19,6 +21,10 @@ export const YOUTUBE_UNKNOWN_HEIGHT_CEILING = 1080;
 
 export interface YouTubeQualityReadResult {
   heights?: number[];
+  formats?: YouTubeFormatInfo[];
+  audio?: YouTubeAudioInfo;
+  duration?: number;
+  title?: string;
   height?: number;
   portrait?: boolean;
 }
@@ -108,13 +114,23 @@ export function youtubeNativeFormat(quality: string | undefined, portrait = fals
  */
 export function isYouTubeMediaUrl(url: string): boolean {
   try {
-    const host = new URL(url).hostname.toLowerCase();
-    return (
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if (
       host === 'googlevideo.com' ||
       host.endsWith('.googlevideo.com') ||
       host === 'ytimg.com' ||
       host.endsWith('.ytimg.com')
-    );
+    ) {
+      return true;
+    }
+    if (
+      (host === 'youtube.com' || host.endsWith('.youtube.com')) &&
+      parsed.pathname.startsWith('/api/timedtext')
+    ) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -174,6 +190,53 @@ export async function readYouTubeQualities(
     tiny: 144,
   };
 
+  type RawYtFormat = {
+    itag?: number;
+    width?: number;
+    height?: number;
+    fps?: number;
+    mimeType?: string;
+    qualityLabel?: string;
+    contentLength?: string | number;
+    bitrate?: number;
+    averageBitrate?: number;
+    approxDurationMs?: string | number;
+    audioQuality?: string;
+    colorInfo?: { transferCharacteristics?: string };
+  };
+
+  const codecFamily = (mime?: string): string | undefined => {
+    if (!mime) return undefined;
+    const lower = mime.toLowerCase();
+    if (lower.includes('avc1') || lower.includes('h264')) return 'H.264';
+    if (lower.includes('vp9') || lower.includes('vp09')) return 'VP9';
+    if (lower.includes('av01')) return 'AV1';
+    if (lower.includes('hev1') || lower.includes('hvc1')) return 'HEVC';
+    if (lower.includes('mp4a')) return 'AAC';
+    if (lower.includes('opus')) return 'Opus';
+    return undefined;
+  };
+
+  const codecRank = (codec?: string): number => {
+    // Match Prism's default MP4 preference: H.264 first, then VP9, then AV1.
+    if (codec === 'H.264') return 3;
+    if (codec === 'VP9') return 2;
+    if (codec === 'AV1') return 1;
+    return 0;
+  };
+
+  const formatBytes = (f: RawYtFormat, durationSec?: number): { bytes?: number; approx: boolean } => {
+    const cl = Number(f.contentLength);
+    if (Number.isFinite(cl) && cl > 0) return { bytes: Math.round(cl), approx: false };
+    const br = Number(f.averageBitrate ?? f.bitrate);
+    const ms = Number(f.approxDurationMs);
+    const dur = Number.isFinite(ms) && ms > 0 ? ms / 1000 : durationSec;
+    if (Number.isFinite(br) && br > 0 && dur && Number.isFinite(dur) && dur > 0) {
+      return { bytes: Math.round((br * dur) / 8), approx: true };
+    }
+    return { approx: true };
+  };
+
   const read = (): YouTubeQualityReadResult => {
     try {
       const player = document.getElementById('movie_player') as
@@ -185,33 +248,138 @@ export async function readYouTubeQualities(
       const found = new Set<number>();
       const response = player?.getPlayerResponse?.() as
         | {
-            videoDetails?: { videoId?: string };
+            videoDetails?: { videoId?: string; lengthSeconds?: string | number; title?: string };
             streamingData?: {
-              formats?: { width?: number; height?: number }[];
-              adaptiveFormats?: { width?: number; height?: number }[];
+              formats?: RawYtFormat[];
+              adaptiveFormats?: RawYtFormat[];
             };
           }
         | undefined;
       const responseId = response?.videoDetails?.videoId;
       const current = !expectedVideoId || !responseId || responseId === expectedVideoId;
       let portrait: boolean | undefined;
-      if (current) {
-        const formats = [
-          ...(response?.streamingData?.formats ?? []),
-          ...(response?.streamingData?.adaptiveFormats ?? []),
+      let duration: number | undefined;
+      let title: string | undefined;
+      let formatsOut: YouTubeFormatInfo[] | undefined;
+      let audioOut: YouTubeAudioInfo | undefined;
+
+      if (current && response) {
+        const len = Number(response.videoDetails?.lengthSeconds);
+        if (Number.isFinite(len) && len > 0) duration = Math.round(len);
+        if (typeof response.videoDetails?.title === 'string' && response.videoDetails.title.trim()) {
+          title = response.videoDetails.title.trim();
+        }
+
+        const muxed = response.streamingData?.formats ?? [];
+        const adaptive = response.streamingData?.adaptiveFormats ?? [];
+
+        // Best M4A (AAC) and Opus audio track sizes for accurate combined totals.
+        let bestM4aBytes: number | undefined;
+        let bestM4aApprox = true;
+        let bestOpusBytes: number | undefined;
+        let bestOpusApprox = true;
+        for (const f of adaptive) {
+          const mime = (f.mimeType ?? '').toLowerCase();
+          if (!mime.startsWith('audio/')) continue;
+          const sz = formatBytes(f, duration);
+          if (!sz.bytes) continue;
+          if (mime.includes('mp4') || mime.includes('mp4a')) {
+            if (!bestM4aBytes || sz.bytes > bestM4aBytes) {
+              bestM4aBytes = sz.bytes;
+              bestM4aApprox = sz.approx;
+            }
+          } else if (mime.includes('opus') || mime.includes('webm')) {
+            if (!bestOpusBytes || sz.bytes > bestOpusBytes) {
+              bestOpusBytes = sz.bytes;
+              bestOpusApprox = sz.approx;
+            }
+          }
+        }
+        const bestAudioBytes = bestM4aBytes ?? bestOpusBytes;
+        const bestAudioApprox = bestM4aBytes ? bestM4aApprox : bestOpusApprox;
+        if (bestM4aBytes || bestOpusBytes || duration) {
+          audioOut = {
+            ...(bestM4aBytes ? { m4aSize: bestM4aBytes } : {}),
+            ...(bestOpusBytes ? { opusSize: bestOpusBytes } : {}),
+            ...(duration ? { mp3EstSize: Math.round((192_000 * duration) / 8) } : {}),
+            estimatedSize: bestAudioApprox,
+          };
+        }
+
+        // Deduplicate video formats per (shortSide, highFps, hdr), preferring H.264 > VP9 > AV1,
+        // matching Prism's quality picker rows.
+        const bestByKey = new Map<string, { info: YouTubeFormatInfo; rank: number; br: number }>();
+        const allFormats: Array<{ f: RawYtFormat; isMuxed: boolean }> = [
+          ...adaptive.map((f) => ({ f, isMuxed: false })),
+          ...muxed.map((f) => ({ f, isMuxed: true })),
         ];
-        for (const format of formats) {
-          const width = Number(format?.width);
-          const height = Number(format?.height);
+        for (const { f, isMuxed } of allFormats) {
+          const mime = (f.mimeType ?? '').toLowerCase();
+          if (mime && !mime.startsWith('video/')) continue;
+          const width = Number(f.width);
+          const height = Number(f.height);
           const sized =
             Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0;
           if (sized) portrait = width < height;
-          // Quality is the short side, as YouTube labels it: a portrait
-          // 1080x1920 video is "1080p", not "1920p".
           const quality = sized ? Math.min(width, height) : height;
-          if (Number.isFinite(quality) && quality > 0) found.add(Math.round(quality));
+          if (!Number.isFinite(quality) || quality <= 0) continue;
+          const shortSide = Math.round(quality);
+          found.add(shortSide);
+
+          const fpsRaw = Number(f.fps);
+          const fps = Number.isFinite(fpsRaw) && fpsRaw > 0 ? Math.round(fpsRaw) : undefined;
+          const transfer = f.colorInfo?.transferCharacteristics ?? '';
+          const hdr =
+            /hdr/i.test(f.qualityLabel ?? '') ||
+            transfer.includes('SMPTE_2084') ||
+            transfer.includes('ARIB_STD_B67');
+          const vcodec = codecFamily(f.mimeType);
+          const sz = formatBytes(f, duration);
+          const totalBytes = sz.bytes
+            ? isMuxed
+              ? sz.bytes
+              : sz.bytes + (bestAudioBytes ?? 0)
+            : undefined;
+          const approx = sz.approx || (!isMuxed && bestAudioApprox);
+          const fpsBucket = fps && fps >= 48 ? Math.round(fps) : 30;
+          const key = `${shortSide}:${fpsBucket}:${hdr ? 'hdr' : 'sdr'}`;
+          const rank = codecRank(vcodec);
+          const br = Number(f.averageBitrate ?? f.bitrate) || 0;
+          const existing = bestByKey.get(key);
+          const replace =
+            !existing ||
+            rank > existing.rank ||
+            (rank === existing.rank && Boolean(totalBytes) && !existing.info.size) ||
+            (rank === existing.rank && br > existing.br);
+          if (replace) {
+            bestByKey.set(key, {
+              rank,
+              br,
+              info: {
+                height: shortSide,
+                ...(sized ? { width: Math.round(width), rawHeight: Math.round(height) } : {}),
+                ...(fps ? { fps } : {}),
+                ...(hdr ? { hdr: true } : {}),
+                ...(vcodec ? { vcodec } : {}),
+                container: mime.includes('webm') && vcodec !== 'H.264' ? 'WEBM' : 'MP4',
+                ...(totalBytes ? { size: totalBytes, estimatedSize: approx } : {}),
+                ...(f.qualityLabel ? { qualityLabel: f.qualityLabel } : {}),
+              },
+            });
+          }
+        }
+        if (bestByKey.size) {
+          formatsOut = [...bestByKey.values()]
+            .map((entry) => entry.info)
+            .sort(
+              (a, b) =>
+                b.height - a.height ||
+                Number(Boolean(b.hdr)) - Number(Boolean(a.hdr)) ||
+                (b.fps ?? 0) - (a.fps ?? 0),
+            );
         }
       }
+
       // Always union the player's own level list — never only as a fallback.
       for (const level of player?.getAvailableQualityLevels?.() ?? []) {
         const height = levels[level];
@@ -228,6 +396,10 @@ export async function readYouTubeQualities(
             : undefined;
       return {
         heights: found.size ? [...found].sort((a, b) => b - a) : undefined,
+        ...(formatsOut?.length ? { formats: formatsOut } : {}),
+        ...(audioOut ? { audio: audioOut } : {}),
+        ...(duration ? { duration } : {}),
+        ...(title ? { title } : {}),
         height: rendered,
         portrait:
           renderedWidth > 0 && renderedHeight > 0
@@ -241,7 +413,7 @@ export async function readYouTubeQualities(
 
   let result = read();
   // Up to ~3 s: the player builds its stream list shortly after navigation.
-  for (let attempt = 0; attempt < 12 && !result.heights?.length; attempt += 1) {
+  for (let attempt = 0; attempt < 12 && !result.heights?.length && !result.formats?.length; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 250));
     result = read();
   }
