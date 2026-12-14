@@ -208,7 +208,8 @@ describe('downloadGroupOption & sendVideo extensions', () => {
     expect(opt1080.variantIndex).toBe(1);
 
     await downloadGroupOption(1, group!.pageUrl, opt1080, group!);
-    expect(nativeRequest.mock.calls[0]![0]).toMatchObject({
+    const dashCall = nativeRequest.mock.calls[0]![0] as Record<string, unknown>;
+    expect(dashCall).toMatchObject({
       type: 'video',
       streams: [
         expect.objectContaining({
@@ -217,8 +218,9 @@ describe('downloadGroupOption & sendVideo extensions', () => {
           variantIndex: 1,
         }),
       ],
-      maxHeight: 1080,
     });
+    expect(dashCall.maxHeight).toBeUndefined();
+    expect(dashCall.audioOnly).toBeUndefined();
   });
 
   it('sends raw master playlist variantIndex on HLS master with separate audio', async () => {
@@ -253,7 +255,8 @@ video/1080.m3u8
     expect(opt1080.variantIndex).toBe(2);
 
     await downloadGroupOption(1, group!.pageUrl, opt1080, group!);
-    expect(nativeRequest.mock.calls[0]![0]).toMatchObject({
+    const hlsCall = nativeRequest.mock.calls[0]![0] as Record<string, unknown>;
+    expect(hlsCall).toMatchObject({
       type: 'video',
       streams: [
         expect.objectContaining({
@@ -262,8 +265,9 @@ video/1080.m3u8
           variantIndex: 2,
         }),
       ],
-      maxHeight: 1080,
     });
+    expect(hlsCall.maxHeight).toBeUndefined();
+    expect(hlsCall.audioOnly).toBeUndefined();
   });
 
   it('rejects unsupported blob MSE groups instead of sending blob: URLs to native host', async () => {

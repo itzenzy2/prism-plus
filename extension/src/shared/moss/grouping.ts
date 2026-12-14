@@ -688,9 +688,29 @@ export function groupDetections(detections: DetectedMedia[]): MediaGroup[] {
   const directGroups = new Map<string, DetectedMedia[]>();
   const singles: DetectedMedia[] = [];
 
+  // Collect all child variant/track URLs referenced by multi-variant HLS master playlists so a
+  // separately-sniffed media playlist (`chunklist.m3u8` / Twitch variant) doesn't appear as a
+  // redundant second "HLS · Best" card right next to its own master playlist.
+  const hlsMasterChildUrls = new Set<string>();
+  for (const detection of detections) {
+    if (detection.kind === 'hls' && detection.hls?.variants.length) {
+      for (const v of detection.hls.variants) hlsMasterChildUrls.add(looseUrlKey(v.url));
+      for (const a of detection.hls.audio) {
+        if (a.url) hlsMasterChildUrls.add(looseUrlKey(a.url));
+      }
+    }
+  }
+
   for (const detection of detections) {
     const bucket = kindBucket(detection.kind);
     if (bucket === 'hls' || bucket === 'dash') {
+      if (
+        bucket === 'hls' &&
+        !detection.hls?.variants.length &&
+        hlsMasterChildUrls.has(looseUrlKey(detection.url))
+      ) {
+        continue;
+      }
       const manifestKey =
         bucket === 'hls'
           ? detection.hls?.masterUrl || looseUrlKey(detection.url)

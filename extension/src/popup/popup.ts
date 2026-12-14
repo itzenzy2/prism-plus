@@ -31,6 +31,7 @@ let tabId = -1;
 let state: PopupGroupsState | null = null;
 let busy = false;
 let searchQuery = '';
+let searchOpen = false;
 let filters: FilterState = { ...DEFAULT_FILTERS, types: [...DEFAULT_FILTERS.types] };
 let filterPanelOpen = false;
 let noiseOpen = false;
@@ -308,25 +309,25 @@ function mediaCardHtml(group: MediaGroup): string {
   const notice = group.unsupportedReason || group.error;
 
   return `<article class="media" data-group="${esc(group.id)}">
-    <div class="thumb">${thumbHtml}${durBadge}</div>
-    <div class="media-body">
-      <div class="media-head">
+    <div class="media-top">
+      <div class="thumb">${thumbHtml}${durBadge}</div>
+      <div class="media-info">
         <span class="name" title="${esc(group.title)}">${esc(group.title)}</span>
+        <div class="meta-row">
+          <span class="pill-type">${esc(bucketLabel(group))}</span>
+          ${group.drm ? '<span class="pill-drm">DRM</span>' : ''}
+          ${trackBadge}
+          ${detailText ? `<span class="meta-detail tnum">${esc(detailText)}</span>` : ''}
+        </div>
       </div>
-      <div class="meta-row">
-        <span class="pill-type">${esc(bucketLabel(group))}</span>
-        ${group.drm ? '<span class="pill-drm">DRM</span>' : ''}
-        ${trackBadge}
-        ${detailText ? `<span class="meta-detail tnum">${esc(detailText)}</span>` : ''}
-      </div>
-      ${notice ? `<div class="media-notice${group.error && !group.unsupportedReason ? ' is-error' : ''}">${icons.alert(12)}<span>${esc(notice)}</span></div>` : ''}
-      <div class="controls-row">
-        <select class="variant tnum" data-group="${esc(group.id)}" aria-label="${esc(tr('quality', 'Quality'))}"${singleOption && group.options.length === 0 ? ' disabled' : ''}>
-          ${group.options.length ? renderOptionsHtml(group, picked) : '<option>Default</option>'}
-        </select>
-        <button type="button" class="btn primary sm dl-btn" data-act="media" data-group="${esc(group.id)}"${dlDisabled}>${icons.download(13)}${esc(dlLabel)}</button>
-        <button type="button" class="btn icon sm more-btn" data-act="menu" data-group="${esc(group.id)}" aria-haspopup="menu" aria-expanded="${openMenuGroupId === group.id ? 'true' : 'false'}" title="More actions" aria-label="More actions">${icons.more(14)}</button>
-      </div>
+    </div>
+    ${notice ? `<div class="media-notice${group.error && !group.unsupportedReason ? ' is-error' : ''}">${icons.alert(12)}<span>${esc(notice)}</span></div>` : ''}
+    <div class="controls-row">
+      <select class="variant tnum" data-group="${esc(group.id)}" aria-label="${esc(tr('quality', 'Quality'))}"${singleOption && group.options.length === 0 ? ' disabled' : ''}>
+        ${group.options.length ? renderOptionsHtml(group, picked) : '<option>Default</option>'}
+      </select>
+      <button type="button" class="btn primary sm dl-btn" data-act="media" data-group="${esc(group.id)}"${dlDisabled}>${icons.download(13)}${esc(dlLabel)}</button>
+      <button type="button" class="btn icon sm more-btn" data-act="menu" data-group="${esc(group.id)}" aria-haspopup="menu" aria-expanded="${openMenuGroupId === group.id ? 'true' : 'false'}" title="More actions" aria-label="More actions">${icons.more(14)}</button>
     </div>
   </article>`;
 }
@@ -340,32 +341,41 @@ function renderShell(): void {
 
   app.innerHTML = `
     <header class="top" id="hdr-slot"></header>
-    <section class="toolbar card" id="toolbar-slot"></section>
+    <section class="toolbar" id="toolbar-slot"></section>
     <div id="alert-slot"></div>
-    <section class="section card" id="media-section">
-      <div class="search-bar" id="search-bar">
+    <section class="section" id="media-section">
+      <div class="section-bar">
+        <span class="section-title">Media <span class="count-badge tnum" id="media-count">0</span></span>
+        <div class="section-actions">
+          <button type="button" id="search-btn" class="btn icon sm tool-btn" data-act="toggle-search" title="Search media (/)" aria-label="Search media" aria-expanded="false">
+            ${icons.search(14)}
+          </button>
+          <button type="button" id="filter-btn" class="btn icon sm tool-btn filter-btn" data-act="toggle-filter" title="Filter & sort" aria-label="Filter and sort" aria-expanded="false">
+            ${icons.filter(14)}
+            <span class="filter-dot" id="filter-dot" hidden></span>
+          </button>
+          <button type="button" id="clear-btn" class="btn ghost sm" data-act="clear" title="${esc(tr('clearMediaHint', 'Clear the list. Media the page plays next shows up again.'))}">${esc(tr('clearMedia', 'Clear'))}</button>
+        </div>
+      </div>
+      <div class="search-row" id="search-row" hidden>
         <div class="search-wrap">
-          <span class="search-ic">${icons.search(14)}</span>
+          <span class="search-ic">${icons.search(13)}</span>
           <input type="search" id="search-input" class="search-input" placeholder="Search media, title, URL…" aria-label="Search detected media" autocomplete="off" spellcheck="false" />
           <button type="button" id="search-clear" class="search-clear" title="Clear search" aria-label="Clear search" hidden>${icons.x(12)}</button>
         </div>
-        <button type="button" id="filter-btn" class="btn icon sm filter-btn" data-act="toggle-filter" title="Filter & sort" aria-label="Filter and sort" aria-expanded="false">
-          ${icons.filter(14)}
-          <span class="filter-dot" id="filter-dot" hidden></span>
-        </button>
-        <span class="count-badge tnum" id="media-count">0</span>
-        <button type="button" id="clear-btn" class="btn ghost sm" data-act="clear" title="${esc(tr('clearMediaHint', 'Clear the list. Media the page plays next shows up again.'))}">${esc(tr('clearMedia', 'Clear'))}</button>
       </div>
       <div class="filter-panel" id="filter-panel" hidden></div>
       <div id="media-list-slot"></div>
     </section>
-    <section class="grab" aria-label="Page collector">
-      <button type="button" class="btn" data-act="collect" data-mode="links">${icons.link(14)}${esc(tr('allLinks', 'All links'))}</button>
-      <button type="button" class="btn" data-act="collect" data-mode="images">${icons.image(14)}${esc(tr('allImages', 'All images'))}</button>
-      <button type="button" class="btn" data-act="collect" data-mode="videos">${icons.film(14)}${esc(tr('allVideos', 'All videos'))}</button>
-    </section>
+    <div class="grab-wrap">
+      <section class="grab" aria-label="Page collector">
+        <button type="button" class="btn" data-act="collect" data-mode="links">${icons.link(13)}${esc(tr('allLinks', 'All links'))}</button>
+        <button type="button" class="btn" data-act="collect" data-mode="images">${icons.image(13)}${esc(tr('allImages', 'All images'))}</button>
+        <button type="button" class="btn" data-act="collect" data-mode="videos">${icons.film(13)}${esc(tr('allVideos', 'All videos'))}</button>
+      </section>
+    </div>
     <footer class="foot">
-      <button type="button" class="btn ghost sm" data-act="open">${prismMark(15)}${esc(tr('openPrism', 'Open Prism Plus'))}</button>
+      <button type="button" class="btn ghost sm" data-act="open">${prismMark(14)}${esc(tr('openPrism', 'Open Prism Plus'))}</button>
       <span class="spacer"></span>
       <button type="button" class="btn ghost icon sm" data-act="options" title="${esc(tr('options', 'Options'))}" aria-label="${esc(tr('options', 'Options'))}">${icons.gear(15)}</button>
     </footer>
@@ -422,7 +432,7 @@ function renderHeader(): void {
   if (!hdr || !state) return;
   const host = hostOf(state.tabUrl);
   hdr.innerHTML = `
-    <span class="tile">${prismMark(20)}</span>
+    <span class="tile">${prismMark(17)}</span>
     <div class="brand">
       <span class="brand-title">Prism Plus</span>
       <span class="brand-sub">${esc(host || tr('downloadManager', 'Download manager'))}</span>
@@ -549,6 +559,16 @@ function visibleGroups(): MediaGroup[] {
   return state.groups.filter((g) => !hidden.has(g.id));
 }
 
+function renderSearchVisibility(itemCount: number): void {
+  const row = document.getElementById('search-row');
+  const btn = document.getElementById('search-btn');
+  if (!row || !btn) return;
+  const shown = searchOpen || Boolean(searchQuery) || itemCount >= 5;
+  row.hidden = !shown;
+  btn.classList.toggle('is-active', shown);
+  btn.setAttribute('aria-expanded', shown ? 'true' : 'false');
+}
+
 function renderMediaList(): void {
   const slot = document.getElementById('media-list-slot');
   const countEl = document.getElementById('media-count');
@@ -556,6 +576,7 @@ function renderMediaList(): void {
   if (!slot || !state) return;
 
   const base = visibleGroups();
+  renderSearchVisibility(base.length);
   const filtered = filterGroups(base, searchQuery, filters);
 
   if (countEl) countEl.textContent = String(filtered.length);
@@ -823,6 +844,22 @@ function startDelayedClear(): void {
 async function act(el: HTMLElement): Promise<void> {
   if (!state) return;
   const a = el.dataset.act;
+
+  if (a === 'toggle-search') {
+    searchOpen = !searchOpen;
+    if (!searchOpen) {
+      searchQuery = '';
+      const input = document.getElementById('search-input') as HTMLInputElement | null;
+      const clearSearch = document.getElementById('search-clear') as HTMLButtonElement | null;
+      if (input) input.value = '';
+      if (clearSearch) clearSearch.hidden = true;
+      renderMediaList();
+    } else {
+      renderSearchVisibility(visibleGroups().length);
+      (document.getElementById('search-input') as HTMLInputElement | null)?.focus();
+    }
+    return;
+  }
 
   if (a === 'toggle-filter') {
     filterPanelOpen = !filterPanelOpen;
@@ -1163,8 +1200,28 @@ app.addEventListener('change', async (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && openMenuGroupId) {
-    closeSplitMenu();
+  if (e.key === 'Escape') {
+    if (openMenuGroupId) {
+      closeSplitMenu();
+      return;
+    }
+    if (searchOpen && !searchQuery) {
+      searchOpen = false;
+      renderSearchVisibility(visibleGroups().length);
+    }
+    return;
+  }
+  if (
+    e.key === '/' &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement)
+  ) {
+    e.preventDefault();
+    searchOpen = true;
+    renderSearchVisibility(visibleGroups().length);
+    (document.getElementById('search-input') as HTMLInputElement | null)?.focus();
   }
 });
 

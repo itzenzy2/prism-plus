@@ -897,6 +897,39 @@ describe('Classification, dedupe, grouping, noise & filtering', () => {
     expect(withReal[0]?.primary.id).toBe('real-hls');
   });
 
+  it('suppresses a child HLS media playlist when its parent master playlist is already detected', () => {
+    const childUrl = 'https://cdn.test/vod/1440p60/index-dvr.m3u8?token=abc';
+    const master = media({
+      id: 'hls-master',
+      kind: 'hls',
+      url: 'https://cdn.test/vod/master.m3u8',
+      hls: {
+        masterUrl: 'https://cdn.test/vod/master.m3u8',
+        variants: [
+          { url: childUrl, height: 1440, bandwidth: 8_000_000, rawIndex: 0 },
+          { url: 'https://cdn.test/vod/720p/index-dvr.m3u8', height: 720, bandwidth: 3_000_000, rawIndex: 1 },
+        ],
+        audio: [],
+        subtitles: [],
+      },
+    });
+    const child = media({
+      id: 'hls-child',
+      kind: 'hls',
+      url: 'https://cdn.test/vod/1440p60/index-dvr.m3u8?token=xyz',
+      hls: {
+        masterUrl: 'https://cdn.test/vod/1440p60/index-dvr.m3u8?token=xyz',
+        variants: [],
+        audio: [],
+        subtitles: [],
+      },
+    });
+    const groups = groupDetections([child, master]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]?.primary.id).toBe('hls-master');
+    expect(groups[0]?.options.filter((o) => o.role === 'video')).toHaveLength(2);
+  });
+
   it('formats bytes, durations, and resolutions cleanly', () => {
     expect(formatBytes(1536)).toBe('1.5 KB');
     expect(formatBytes(undefined)).toBe('—');

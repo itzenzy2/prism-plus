@@ -1851,9 +1851,11 @@ impl Core {
                     .cloned()
                     .unwrap_or_default();
                 let format_id = s("formatId");
-                // A format picked in the in-page menu (or an instant quality hint): start right
-                // away using the cached probe if present, else pass a structured hint for VideoJob.
-                if format_id.is_some() || max_height.is_some() || audio_only {
+                // A format picked in the in-page menu (or an instant yt-dlp quality hint): start
+                // right away using the cached probe if present, else pass a structured hint for
+                // VideoJob. Never hijack explicit sniffed `streams` (HLS/DASH/direct) into yt-dlp!
+                if streams.is_empty() && (format_id.is_some() || max_height.is_some() || audio_only)
+                {
                     let canonical = jobs::canonical_probe_key(&page_url);
                     let cached = {
                         let mut st = self.0.state.lock();
@@ -1899,9 +1901,13 @@ impl Core {
                         let resolved_id = has_cached
                             .then(|| choice.get("id").and_then(|v| v.as_str()).map(String::from))
                             .flatten();
+                        let fallback_hint_id = max_height
+                            .map(|h| format!("v{h}p"))
+                            .or_else(|| audio_only.then(|| "a-m4a".to_string()));
                         let preselected = resolved_id
                             .or(format_id)
-                            .or_else(|| choice.get("id").and_then(|v| v.as_str()).map(String::from));
+                            .or_else(|| choice.get("id").and_then(|v| v.as_str()).map(String::from))
+                            .or(fallback_hint_id);
                         let v = self.open_video_with(
                             page_url,
                             title,
@@ -3358,6 +3364,33 @@ mod file_name_tests {
         assert_eq!(sub_item.kind, ItemKind::Http);
         assert_eq!(sub_item.referer.as_deref(), Some("https://www.youtube.com/watch?v=aqz-KE-bpKQ"));
         assert!(sub_item.file_name.ends_with(".vtt"), "{}", sub_item.file_name);
+
+        // Explicit sniffed HLS stream with maxHeight MUST route to direct HLS capture (not yt-dlp VideoWindow).
+        let hls = core
+            .handle_message(json!({
+                "type": "video",
+                "pageUrl": "https://www.twitch.tv/videos/123456789",
+                "title": "Twitch VOD",
+                "maxHeight": 1440,
+                "streams": [{
+                    "url": "https://d1m7jfoe9zdc1j.cloudfront.net/vod/1440p60/index-dvr.m3u8",
+                    "kind": "hls",
+                    "quality": "1440p",
+                    "size": 9700000000_u64
+                }],
+                "cookies": "twilight-user=1",
+                "userAgent": "TestUA/1.0"
+            }))
+            .await;
+        assert_eq!(hls["ok"], true, "{hls}");
+        let hls_id = hls["downloadId"].as_str().unwrap().to_string();
+        let hls_item = core.item(&hls_id).unwrap();
+        assert_eq!(hls_item.kind, ItemKind::Hls);
+        assert_eq!(
+            hls_item.url,
+            "https://d1m7jfoe9zdc1j.cloudfront.net/vod/1440p60/index-dvr.m3u8"
+        );
+        assert!(core.0.state.lock().videos.is_empty());
 
         core.shutdown().await;
     }

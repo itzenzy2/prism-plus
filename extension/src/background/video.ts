@@ -636,9 +636,9 @@ export async function sendVideo(pageUrl: string, title: string, option: VideoOpt
         cookies: option.stream ? await cookieHeaderFor(option.stream.url, incognito) : '',
         userAgent: userAgent(),
         incognito,
-        ...(option.maxHeight !== undefined ? { maxHeight: option.maxHeight } : {}),
-        ...(option.portrait !== undefined ? { portrait: option.portrait } : {}),
-        ...(option.audioOnly !== undefined ? { audioOnly: option.audioOnly } : {}),
+        ...(!option.stream && option.maxHeight !== undefined ? { maxHeight: option.maxHeight } : {}),
+        ...(!option.stream && option.portrait !== undefined ? { portrait: option.portrait } : {}),
+        ...(!option.stream && option.audioOnly !== undefined ? { audioOnly: option.audioOnly } : {}),
         ...(option.subtitleUrl ? { subtitleUrl: option.subtitleUrl } : {}),
       };
   const reply = await native.request(msg, { timeoutMs: actionTimeout() });
@@ -745,6 +745,24 @@ export async function downloadGroupOption(
 
   // 3) HLS / DASH / Direct / Audio
   const audioOnly = overrides?.audioOnly ?? option.role === 'audio';
+  // Explicit "Download audio only" on a muxed video stream (no standalone audio track): delegate to Prism's yt-dlp audio extractor.
+  if (overrides?.audioOnly && option.role !== 'audio' && /^https?:/i.test(pageUrl)) {
+    const msg: VideoRequest = {
+      type: 'video',
+      pageUrl,
+      title,
+      formatId: 'a-m4a',
+      formatLabel: 'Audio · M4A',
+      streams: [],
+      cookies: await cookieHeaderFor(pageUrl, incognito),
+      userAgent: userAgent(),
+      incognito,
+      audioOnly: true,
+    };
+    const reply = await native.request(msg, { timeoutMs: actionTimeout() });
+    if (reply.accepted === false) throw new Error(t('videoDeclined'));
+    return;
+  }
   const kind: VideoStream['kind'] =
     group.bucket === 'hls' ? 'hls' : group.bucket === 'dash' ? 'dash' : 'direct';
   const hasSeparateHlsAudio = group.bucket === 'hls' && Boolean(group.primary.hls?.audio.length);
@@ -796,8 +814,6 @@ export async function downloadGroupOption(
     cookies: await cookieHeaderFor(stream.url, incognito),
     userAgent: userAgent(),
     incognito,
-    ...(option.height && !audioOnly ? { maxHeight: option.height } : {}),
-    ...(audioOnly ? { audioOnly: true } : {}),
   };
   try {
     const reply = await native.request(msg, { timeoutMs: actionTimeout() });
