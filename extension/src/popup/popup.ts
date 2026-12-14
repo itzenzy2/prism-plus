@@ -25,6 +25,12 @@ import { defaultState } from '../shared/settings';
 if (api?.runtime?.id && api.i18n) setDocumentLanguage();
 
 const IS_DEMO = new URLSearchParams(location.search).has('demo');
+if (IS_DEMO) {
+  const demoTheme = new URLSearchParams(location.search).get('theme');
+  if (demoTheme === 'light' || demoTheme === 'dark') {
+    document.documentElement.dataset.theme = demoTheme;
+  }
+}
 const app = document.getElementById('app')!;
 
 let tabId = -1;
@@ -272,6 +278,29 @@ function renderOptionsHtml(group: MediaGroup, picked?: MediaOption): string {
   return parts.join('');
 }
 
+function mediaRailClass(group: MediaGroup): string {
+  if (group.error && !group.unsupportedReason) return ' rail-error';
+  if (group.drm || !group.supported || group.unsupportedReason) return ' rail-warn';
+  return '';
+}
+
+function depthGaugeHtml(group: MediaGroup, picked?: MediaOption): string {
+  if (group.drm || !group.supported || !group.options.length) {
+    return `<span class="depth-gauge is-blocked" aria-hidden="true" title="Unavailable"><i></i><i></i><i></i><i></i></span>`;
+  }
+  if (picked?.role === 'audio') {
+    return `<span class="depth-gauge is-audio" aria-hidden="true" title="Audio track"><i class="on"></i><i class="on"></i><i></i><i></i></span>`;
+  }
+  if (picked?.role === 'subtitles') {
+    return `<span class="depth-gauge tier-1" aria-hidden="true" title="Subtitles"><i class="on"></i><i></i><i></i><i></i></span>`;
+  }
+  const h = picked?.height || maxGroupHeight(group);
+  const level = h >= 1440 ? 4 : h >= 1080 ? 3 : h >= 720 ? 2 : 1;
+  const label = h > 0 ? `${h}p quality tier` : 'Standard quality';
+  const bars = [1, 2, 3, 4].map((n) => `<i${n <= level ? ' class="on"' : ''}></i>`).join('');
+  return `<span class="depth-gauge tier-${level}" aria-hidden="true" title="${esc(label)}">${bars}</span>`;
+}
+
 function mediaCardHtml(group: MediaGroup): string {
   const picked = chosenOptionFor(group);
   const durBadge = group.isLive
@@ -308,7 +337,7 @@ function mediaCardHtml(group: MediaGroup): string {
         : '';
   const notice = group.unsupportedReason || group.error;
 
-  return `<article class="media" data-group="${esc(group.id)}">
+  return `<article class="media${mediaRailClass(group)}" data-group="${esc(group.id)}">
     <div class="media-top">
       <div class="thumb">${thumbHtml}${durBadge}</div>
       <div class="media-info">
@@ -323,6 +352,7 @@ function mediaCardHtml(group: MediaGroup): string {
     </div>
     ${notice ? `<div class="media-notice${group.error && !group.unsupportedReason ? ' is-error' : ''}">${icons.alert(12)}<span>${esc(notice)}</span></div>` : ''}
     <div class="controls-row">
+      ${depthGaugeHtml(group, picked)}
       <select class="variant tnum" data-group="${esc(group.id)}" aria-label="${esc(tr('quality', 'Quality'))}"${singleOption && group.options.length === 0 ? ' disabled' : ''}>
         ${group.options.length ? renderOptionsHtml(group, picked) : '<option>Default</option>'}
       </select>
@@ -645,7 +675,7 @@ function renderMediaList(): void {
 
   const noiseHtml = noisyGroups.length
     ? `<details class="noise-group" id="noise-group"${noiseOpen ? ' open' : ''}>
-        <summary><span>Small clips / previews</span><span class="count-badge tnum">${noisyGroups.length}</span></summary>
+        <summary><span class="noise-label"><span class="noise-chev">${icons.chevronDown(13)}</span><span>Small clips / previews</span></span><span class="count-badge tnum">${noisyGroups.length}</span></summary>
         <div class="noise-list">${noisyGroups.map(mediaCardHtml).join('')}</div>
       </details>`
     : '';
@@ -1237,7 +1267,7 @@ if (api?.runtime?.onMessage) {
 /* ------------------------------ Demo Preview Data ---------------------- */
 
 function svgThumb(label: string, accent: string): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="72" viewBox="0 0 120 72"><rect width="120" height="72" fill="#18181b"/><rect x="8" y="8" width="104" height="56" rx="4" fill="#27272a"/><circle cx="60" cy="36" r="14" fill="${accent}" fill-opacity="0.22"/><polygon points="56,30 67,36 56,42" fill="#f4f4f5"/><text x="12" y="20" fill="#a1a1aa" font-family="sans-serif" font-size="9" font-weight="600">${label}</text></svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="72" viewBox="0 0 120 72"><rect width="120" height="72" fill="#13222a"/><rect x="8" y="8" width="104" height="56" rx="4" fill="#1d333f"/><circle cx="60" cy="36" r="14" fill="${accent}" fill-opacity="0.24"/><polygon points="56,30 67,36 56,42" fill="#edf5f7"/><text x="12" y="20" fill="#a3bcc7" font-family="sans-serif" font-size="9" font-weight="600">${label}</text></svg>`;
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
 
@@ -1255,7 +1285,7 @@ function buildDemoState(): PopupGroupsState {
     pageTitle: 'Charge — Blender Open Movie (4K) - YouTube',
     host: 'youtube.com',
     title: 'Charge — Blender Open Movie (4K)',
-    thumbnail: svgThumb('4K HDR', '#f4f4f5'),
+    thumbnail: svgThumb('4K HDR', '#38a8cc'),
     duration: 214,
     width: 3840,
     height: 2160,
@@ -1289,7 +1319,7 @@ function buildDemoState(): PopupGroupsState {
       pageTitle: 'Grand Finals — Main Broadcast',
       host: 'twitch.tv',
       title: 'Grand Finals — Main Broadcast (60fps)',
-      thumbnail: svgThumb('HLS', '#22c55e'),
+      thumbnail: svgThumb('HLS', '#49cf9f'),
       duration: 3420,
       hasAudio: true,
       supported: true,
@@ -1322,7 +1352,7 @@ function buildDemoState(): PopupGroupsState {
       pageTitle: 'Product Showcase',
       host: 'example.com',
       title: 'product-demo-1080p.mp4',
-      thumbnail: svgThumb('MP4', '#a1a1aa'),
+      thumbnail: svgThumb('MP4', '#8ba7b4'),
       contentType: 'video/mp4',
       size: 50_960_793,
       duration: 92,

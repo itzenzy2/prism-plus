@@ -5,6 +5,14 @@ import type { CaptureSettings } from '../shared/protocol';
 import { DEFAULT_SETTINGS, STATE_KEY, type StoredState, normalizeState } from '../shared/settings';
 
 if (api?.runtime?.id && api.i18n) localizeDocument();
+const PREVIEW_PARAMS = new URLSearchParams(location.search);
+const IS_DEMO = PREVIEW_PARAMS.has('demo');
+if (IS_DEMO) {
+  const demoTheme = PREVIEW_PARAMS.get('theme');
+  if (demoTheme === 'light' || demoTheme === 'dark') {
+    document.documentElement.dataset.theme = demoTheme;
+  }
+}
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const form = $<HTMLFormElement>('form');
@@ -55,7 +63,10 @@ function read(): Partial<CaptureSettings> {
 }
 
 async function load(): Promise<void> {
-  if (!api?.storage?.local) return;
+  if (!api?.storage?.local) {
+    if (IS_DEMO) fill(DEFAULT_SETTINGS);
+    return;
+  }
   const r = await api.storage.local.get(STATE_KEY);
   const st = normalizeState(r[STATE_KEY]);
   fill(st.settings, st);

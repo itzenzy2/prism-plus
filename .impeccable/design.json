@@ -1,0 +1,569 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-14T22:24:46.581Z",
+  "title": "Design System: Prism Plus",
+  "extensions": {
+    "colorMeta": {
+      "cerulean-channel": {
+        "role": "primary",
+        "displayName": "Cerulean Channel",
+        "canonical": "#0e6d8f",
+        "tonalRamp": ["#05212c", "#083748", "#0b526c", "#0e6d8f", "#2489ab", "#56add0", "#9ed3e8", "#e5f4fa"]
+      },
+      "cerulean-channel-hover": {
+        "role": "primary",
+        "displayName": "Cerulean Channel Hover",
+        "canonical": "#0a5a77",
+        "tonalRamp": ["#041b24", "#062d3c", "#084459", "#0a5a77", "#1b7494", "#4b9cb9", "#94cbe0", "#e2f2f8"]
+      },
+      "cerulean-channel-ink": {
+        "role": "primary",
+        "displayName": "Cerulean Ink (Daylight)",
+        "canonical": "#f7fcfd",
+        "tonalRamp": ["#162426", "#2c464a", "#4a6d72", "#6e9399", "#9ab9be", "#c4dadf", "#e3eff1", "#f7fcfd"]
+      },
+      "cerulean-horizon-light": {
+        "role": "primary",
+        "displayName": "Cerulean Horizon (Daylight)",
+        "canonical": "#2489ab",
+        "tonalRamp": ["#07242e", "#0e3e4f", "#185e76", "#2489ab", "#3fa3c4", "#6ec0da", "#a9dce9", "#e7f6fa"]
+      },
+      "cerulean-bridge": {
+        "role": "primary",
+        "displayName": "Cerulean Bridge (Night)",
+        "canonical": "#38a8cc",
+        "tonalRamp": ["#09242e", "#123f4f", "#1f6279", "#2c84a2", "#38a8cc", "#64bedc", "#a3dbed", "#e6f6fb"]
+      },
+      "cerulean-bridge-hover": {
+        "role": "primary",
+        "displayName": "Cerulean Bridge Hover",
+        "canonical": "#4db9db",
+        "tonalRamp": ["#0a252e", "#144252", "#22677e", "#348fae", "#4db9db", "#77cbe5", "#b0e2f1", "#eaf8fc"]
+      },
+      "cerulean-bridge-ink": {
+        "role": "primary",
+        "displayName": "Cerulean Ink (Night)",
+        "canonical": "#07161d",
+        "tonalRamp": ["#07161d", "#0f2a36", "#1d4557", "#2e657d", "#488aa6", "#78b1c9", "#b3d7e6", "#e8f4f8"]
+      },
+      "cerulean-focus-dark": {
+        "role": "primary",
+        "displayName": "Cerulean Focus (Night)",
+        "canonical": "#5cc2e3",
+        "tonalRamp": ["#0a252e", "#154454", "#246c84", "#3794b3", "#5cc2e3", "#84d2ec", "#bae6f4", "#ecf8fc"]
+      },
+      "atlantic-slate-header": {
+        "role": "primary",
+        "displayName": "Atlantic Slate Header",
+        "canonical": "#16303d",
+        "tonalRamp": ["#0c1a22", "#16303d", "#224658", "#315f75", "#487c94", "#72a0b5", "#acc8d6", "#e6f0f4"]
+      },
+      "night-bridge-header": {
+        "role": "primary",
+        "displayName": "Night-Bridge Header",
+        "canonical": "#10191e",
+        "tonalRamp": ["#090f12", "#10191e", "#1a2830", "#283c47", "#3d5866", "#668291", "#a2b7c2", "#e5edf1"]
+      },
+      "header-fog-ink": {
+        "role": "primary",
+        "displayName": "Header Fog Ink",
+        "canonical": "#f3f8fa",
+        "tonalRamp": ["#172226", "#2a3c42", "#455d66", "#64818c", "#8ea7b0", "#bacbd1", "#dce7eb", "#f3f8fa"]
+      },
+      "header-frost-ink": {
+        "role": "primary",
+        "displayName": "Header Frost Ink",
+        "canonical": "#edf5f7",
+        "tonalRamp": ["#162124", "#283a40", "#425b63", "#607d87", "#89a3ac", "#b5c8ce", "#d8e5e9", "#edf5f7"]
+      },
+      "header-mist-sub": {
+        "role": "primary",
+        "displayName": "Header Mist Subtitle",
+        "canonical": "#b1cbd6",
+        "tonalRamp": ["#142126", "#243a42", "#3b5965", "#567b89", "#7ea2b0", "#b1cbd6", "#d3e4eb", "#edf5f8"]
+      },
+      "header-slate-sub": {
+        "role": "primary",
+        "displayName": "Header Slate Subtitle",
+        "canonical": "#98b4c2",
+        "tonalRamp": ["#132026", "#233640", "#385360", "#527383", "#7697a8", "#98b4c2", "#c5d7e0", "#eaeff2"]
+      },
+      "harbor-green": {
+        "role": "secondary",
+        "displayName": "Harbor Green",
+        "canonical": "#136f4e",
+        "tonalRamp": ["#062218", "#0b3b29", "#0f553b", "#136f4e", "#229169", "#4bb891", "#8fd9bf", "#e2f6ee"]
+      },
+      "harbor-green-dot": {
+        "role": "secondary",
+        "displayName": "Harbor Green Beacon",
+        "canonical": "#1ca070",
+        "tonalRamp": ["#062519", "#0b412c", "#126445", "#18825a", "#1ca070", "#4ac497", "#91e0c2", "#e3f8f0"]
+      },
+      "harbor-mint": {
+        "role": "secondary",
+        "displayName": "Harbor Mint (Night)",
+        "canonical": "#49cf9f",
+        "tonalRamp": ["#08241a", "#10402f", "#1b6249", "#298967", "#37b085", "#49cf9f", "#92e5c7", "#e4f9f1"]
+      },
+      "beacon-amber": {
+        "role": "secondary",
+        "displayName": "Beacon Amber",
+        "canonical": "#9a5806",
+        "tonalRamp": ["#291702", "#472803", "#6e3e04", "#9a5806", "#bd7416", "#db9942", "#efc488", "#fbf0df"]
+      },
+      "beacon-amber-dot": {
+        "role": "secondary",
+        "displayName": "Beacon Amber Dot",
+        "canonical": "#d98916",
+        "tonalRamp": ["#2c1a03", "#4d2f05", "#764808", "#a4650c", "#d98916", "#e8a84b", "#f4cd90", "#fcf3e3"]
+      },
+      "beacon-gold": {
+        "role": "secondary",
+        "displayName": "Beacon Gold (Night)",
+        "canonical": "#f0b85b",
+        "tonalRamp": ["#2c1e07", "#4d350d", "#755218", "#a17327", "#cb943c", "#f0b85b", "#f7d496", "#fdf5e6"]
+      },
+      "maritime-coral": {
+        "role": "secondary",
+        "displayName": "Maritime Coral",
+        "canonical": "#b83232",
+        "tonalRamp": ["#2c0a0a", "#4e1313", "#7d1f1f", "#b83232", "#cf5252", "#e17f7f", "#f0b6b6", "#fceaea"]
+      },
+      "maritime-coral-dot": {
+        "role": "secondary",
+        "displayName": "Maritime Coral Dot",
+        "canonical": "#dc4545",
+        "tonalRamp": ["#2e0a0a", "#531414", "#862323", "#b63232", "#dc4545", "#e87272", "#f4aaaa", "#fdeaea"]
+      },
+      "maritime-coral-live": {
+        "role": "secondary",
+        "displayName": "Maritime Coral Live",
+        "canonical": "#c93838",
+        "tonalRamp": ["#2d0909", "#501212", "#811f1f", "#b02d2d", "#c93838", "#df6a6a", "#f0a7a7", "#fdeaea"]
+      },
+      "maritime-rose": {
+        "role": "secondary",
+        "displayName": "Maritime Rose (Night)",
+        "canonical": "#f27c7c",
+        "tonalRamp": ["#2e0d0d", "#541a1a", "#832d2d", "#b14343", "#d65d5d", "#f27c7c", "#f7b2b2", "#fdecec"]
+      },
+      "toast-coral-bg": {
+        "role": "secondary",
+        "displayName": "Toast Coral Surface",
+        "canonical": "#a82828",
+        "tonalRamp": ["#280808", "#470f0f", "#731a1a", "#a82828", "#c74848", "#dc7777", "#eeb1b1", "#fce9e9"]
+      },
+      "toast-coral-border": {
+        "role": "secondary",
+        "displayName": "Toast Coral Border",
+        "canonical": "#8c1f1f",
+        "tonalRamp": ["#240707", "#410d0d", "#661616", "#8c1f1f", "#b53c3c", "#d26d6d", "#e8aaaa", "#fbe7e7"]
+      },
+      "toast-plum-bg": {
+        "role": "secondary",
+        "displayName": "Toast Plum Surface (Night)",
+        "canonical": "#401a1e",
+        "tonalRamp": ["#1f0c0e", "#401a1e", "#61292f", "#873c44", "#ab5962", "#c9848b", "#e3b7bc", "#f7e8ea"]
+      },
+      "toast-blush-ink": {
+        "role": "secondary",
+        "displayName": "Toast Blush Ink (Night)",
+        "canonical": "#ffd9d9",
+        "tonalRamp": ["#2d1616", "#4b2626", "#703c3c", "#985858", "#be7c7c", "#dfa6a6", "#f2c6c6", "#ffd9d9"]
+      },
+      "sea-salt-canvas": {
+        "role": "neutral",
+        "displayName": "Sea-Salt Canvas",
+        "canonical": "#edf3f5",
+        "tonalRamp": ["#172124", "#29393e", "#41565d", "#5e7780", "#829aa3", "#adbfc6", "#d2dfe4", "#edf3f5"]
+      },
+      "daylight-paper": {
+        "role": "neutral",
+        "displayName": "Daylight Paper",
+        "canonical": "#fafdfd",
+        "tonalRamp": ["#182222", "#2b3b3b", "#455a5a", "#657d7d", "#8ca4a4", "#b7c9c9", "#dce8e8", "#fafdfd"]
+      },
+      "daylight-wash": {
+        "role": "neutral",
+        "displayName": "Daylight Wash",
+        "canonical": "#e5eff2",
+        "tonalRamp": ["#162124", "#27383e", "#3e555d", "#5a757e", "#7e98a1", "#a9bec5", "#cadce1", "#e5eff2"]
+      },
+      "daylight-sunken": {
+        "role": "neutral",
+        "displayName": "Daylight Sunken",
+        "canonical": "#dce8ec",
+        "tonalRamp": ["#152125", "#26383e", "#3c545d", "#57737d", "#7a959e", "#a4bac2", "#c3d5db", "#dce8ec"]
+      },
+      "pure-overlay": {
+        "role": "neutral",
+        "displayName": "Pure Overlay",
+        "canonical": "#ffffff",
+        "tonalRamp": ["#1a1a1a", "#333333", "#525252", "#737373", "#999999", "#bfbfbf", "#e0e0e0", "#ffffff"]
+      },
+      "daylight-border": {
+        "role": "neutral",
+        "displayName": "Daylight Border",
+        "canonical": "#cbdbe1",
+        "tonalRamp": ["#142024", "#25363d", "#3a525b", "#546f7a", "#75909b", "#9fb4bd", "#cbdbe1", "#eaf1f4"]
+      },
+      "daylight-border-strong": {
+        "role": "neutral",
+        "displayName": "Daylight Border Strong",
+        "canonical": "#aec5ce",
+        "tonalRamp": ["#141f24", "#23343b", "#374f59", "#4f6b76", "#708c97", "#aec5ce", "#cedde3", "#ecf2f5"]
+      },
+      "daylight-divider": {
+        "role": "neutral",
+        "displayName": "Daylight Divider",
+        "canonical": "#d8e5ea",
+        "tonalRamp": ["#152125", "#26383f", "#3c545d", "#56727c", "#79949e", "#a3b8c0", "#d8e5ea", "#eef4f7"]
+      },
+      "daylight-field-border": {
+        "role": "neutral",
+        "displayName": "Daylight Field Border",
+        "canonical": "#b5cad3",
+        "tonalRamp": ["#142024", "#24353c", "#39505a", "#526d78", "#738e99", "#b5cad3", "#d3e0e6", "#edf3f6"]
+      },
+      "daylight-switch-off": {
+        "role": "neutral",
+        "displayName": "Daylight Switch Track Off",
+        "canonical": "#9db4be",
+        "tonalRamp": ["#131e24", "#23343c", "#374e59", "#4f6a75", "#728c98", "#9db4be", "#c4d3da", "#e9eff2"]
+      },
+      "maritime-ink": {
+        "role": "neutral",
+        "displayName": "Maritime Ink",
+        "canonical": "#10222a",
+        "tonalRamp": ["#091318", "#10222a", "#1e3a46", "#315564", "#4f7585", "#7ca0af", "#b3ccd6", "#e7f1f5"]
+      },
+      "slate-cyan-secondary": {
+        "role": "neutral",
+        "displayName": "Slate-Cyan Secondary",
+        "canonical": "#375361",
+        "tonalRamp": ["#0f191e", "#1d2e37", "#2a414d", "#375361", "#527180", "#7c98a6", "#b2c6d0", "#e7eef2"]
+      },
+      "slate-cyan-tertiary": {
+        "role": "neutral",
+        "displayName": "Slate-Cyan Tertiary",
+        "canonical": "#4a6775",
+        "tonalRamp": ["#111c21", "#21323a", "#344b56", "#4a6775", "#688593", "#8ea7b3", "#bdcfd7", "#e9eff2"]
+      },
+      "night-bridge-canvas": {
+        "role": "neutral",
+        "displayName": "Night-Bridge Canvas",
+        "canonical": "#151f24",
+        "tonalRamp": ["#0b1114", "#151f24", "#22323a", "#344954", "#4d6774", "#76909d", "#afc2cc", "#e6eef2"]
+      },
+      "night-bridge-surface": {
+        "role": "neutral",
+        "displayName": "Night-Bridge Surface",
+        "canonical": "#1c2930",
+        "tonalRamp": ["#0d1418", "#1c2930", "#293c46", "#3b5360", "#557180", "#7e99a7", "#b4c7d1", "#e8eff3"]
+      },
+      "night-bridge-elevated": {
+        "role": "neutral",
+        "displayName": "Night-Bridge Elevated",
+        "canonical": "#23333c",
+        "tonalRamp": ["#0e161b", "#23333c", "#304652", "#435e6d", "#5e7c8c", "#86a2b0", "#b9ccd6", "#e9f1f5"]
+      },
+      "night-bridge-sunken": {
+        "role": "neutral",
+        "displayName": "Night-Bridge Sunken",
+        "canonical": "#121b20",
+        "tonalRamp": ["#0a0f12", "#121b20", "#1e2c34", "#2e424d", "#465e6b", "#6f8895", "#aabcc5", "#e5edf1"]
+      },
+      "night-bridge-overlay": {
+        "role": "neutral",
+        "displayName": "Night-Bridge Overlay",
+        "canonical": "#213039",
+        "tonalRamp": ["#0e1519", "#213039", "#2e434f", "#415b6a", "#5c7888", "#849fad", "#b8cbd4", "#e9f0f4"]
+      },
+      "night-bridge-field": {
+        "role": "neutral",
+        "displayName": "Night-Bridge Field",
+        "canonical": "#162228",
+        "tonalRamp": ["#0b1216", "#162228", "#23353e", "#344c58", "#4d6876", "#76919f", "#afc2cc", "#e6eef2"]
+      },
+      "night-bridge-border": {
+        "role": "neutral",
+        "displayName": "Night-Bridge Border",
+        "canonical": "#2c3f4a",
+        "tonalRamp": ["#10181d", "#1d2b33", "#2c3f4a", "#3f5765", "#5a7584", "#829ba9", "#b6c8d2", "#e8eff3"]
+      },
+      "night-bridge-border-strong": {
+        "role": "neutral",
+        "displayName": "Night-Bridge Border Strong",
+        "canonical": "#3d5664",
+        "tonalRamp": ["#111a1f", "#202f38", "#304450", "#3d5664", "#597585", "#819ba9", "#b5c8d2", "#e8eff3"]
+      },
+      "night-bridge-divider": {
+        "role": "neutral",
+        "displayName": "Night-Bridge Divider",
+        "canonical": "#24343d",
+        "tonalRamp": ["#0e151a", "#1a262d", "#24343d", "#374d59", "#516b79", "#7b94a2", "#b1c4ce", "#e7eef2"]
+      },
+      "night-bridge-field-border": {
+        "role": "neutral",
+        "displayName": "Night-Bridge Field Border",
+        "canonical": "#344b57",
+        "tonalRamp": ["#10191e", "#1e2c34", "#344b57", "#486473", "#648292", "#8ba5b3", "#bccdd6", "#eaf1f4"]
+      },
+      "night-bridge-switch-off": {
+        "role": "neutral",
+        "displayName": "Night-Bridge Switch Off",
+        "canonical": "#3c5360",
+        "tonalRamp": ["#11191e", "#202d35", "#30434e", "#3c5360", "#587382", "#8199a7", "#b5c6d0", "#e8eef2"]
+      },
+      "seafoam-bone-ink": {
+        "role": "neutral",
+        "displayName": "Seafoam Bone Ink",
+        "canonical": "#e6f0f3",
+        "tonalRamp": ["#152024", "#26373c", "#3d535a", "#5a747c", "#7f99a1", "#aabec4", "#cde0e6", "#e6f0f3"]
+      },
+      "twilight-slate-secondary": {
+        "role": "neutral",
+        "displayName": "Twilight Slate Secondary",
+        "canonical": "#a3bcc7",
+        "tonalRamp": ["#131f24", "#23353d", "#364f5a", "#4f6d7b", "#71909e", "#a3bcc7", "#c6d7df", "#ebf2f5"]
+      },
+      "twilight-slate-tertiary": {
+        "role": "neutral",
+        "displayName": "Twilight Slate Tertiary",
+        "canonical": "#8ba7b4",
+        "tonalRamp": ["#121d22", "#22333b", "#354d58", "#4d6b79", "#6c8b99", "#8ba7b4", "#b8cbd4", "#e8eff2"]
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Options page hero heading."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Committed maritime header brand title."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Primary popup copy, media titles, and standard buttons."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Section bars, status chips, protocol badges, and control metadata."
+      },
+      "mono": {
+        "displayName": "Mono",
+        "purpose": "Options configuration textareas and inline code patterns."
+      }
+    },
+    "shadows": [
+      {
+        "name": "shadow-sm",
+        "value": "0 1px 3px rgba(16, 34, 42, 0.07)",
+        "purpose": "Daylight resting lift for cards, offline alert banners, and the Options sheet."
+      },
+      {
+        "name": "shadow-sm-dark",
+        "value": "0 1px 3px rgba(6, 12, 16, 0.30)",
+        "purpose": "Night-Bridge resting lift for cards, offline alert banners, and the Options sheet."
+      },
+      {
+        "name": "shadow-row-hover",
+        "value": "0 2px 8px rgba(16, 34, 42, 0.08)",
+        "purpose": "Daylight media card hover and focus-within emphasis."
+      },
+      {
+        "name": "shadow-row-hover-dark",
+        "value": "0 3px 10px rgba(6, 12, 16, 0.36)",
+        "purpose": "Night-Bridge media card hover and focus-within emphasis."
+      },
+      {
+        "name": "shadow-menu",
+        "value": "0 10px 28px rgba(16, 34, 42, 0.16), 0 1px 3px rgba(16, 34, 42, 0.08)",
+        "purpose": "Daylight floating elevation for split menus and bottom toasts."
+      },
+      {
+        "name": "shadow-menu-dark",
+        "value": "0 12px 32px rgba(4, 10, 14, 0.56), 0 0 0 1px rgba(163, 188, 199, 0.12)",
+        "purpose": "Night-Bridge floating elevation for split menus and bottom toasts."
+      },
+      {
+        "name": "shadow-video-overlay",
+        "value": "0 10px 26px rgba(16, 34, 42, 0.18), 0 1px 0 rgba(255, 255, 255, 0.85) inset",
+        "purpose": "Daylight Shadow DOM floating video pill and menu elevation."
+      },
+      {
+        "name": "shadow-video-overlay-dark",
+        "value": "0 12px 30px rgba(6, 13, 18, 0.50), 0 1px 0 rgba(230, 240, 243, 0.08) inset",
+        "purpose": "Night-Bridge Shadow DOM floating video pill and menu elevation."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-chart",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Exponential deceleration easing for buttons, switches, selects, disclosure chevrons, and toasts."
+      },
+      {
+        "name": "duration-press",
+        "value": "80ms",
+        "purpose": "Tactile active button depression feedback."
+      },
+      {
+        "name": "duration-micro",
+        "value": "120ms",
+        "purpose": "Filter pill and menu item hover transitions."
+      },
+      {
+        "name": "duration-standard",
+        "value": "140ms",
+        "purpose": "Standard control border, surface, gauge bar, and chevron transitions."
+      },
+      {
+        "name": "duration-overlay",
+        "value": "160ms",
+        "purpose": "Switch thumb slide and toast entrance/exit transitions."
+      },
+      {
+        "name": "duration-rescan-spin",
+        "value": "650ms",
+        "purpose": "Continuous linear rotation on active Rescan icon button."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "options-compact",
+        "value": "560px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Download Button",
+      "kind": "button",
+      "refersTo": "button-compact-dl",
+      "description": "Single-click Cerulean Channel action used to dispatch a selected stream or download.",
+      "html": "<button type=\"button\" class=\"ds-btn-primary\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 4v11\"/><path d=\"m7 10.5 5 5 5-5\"/><path d=\"M5 19.5h14\"/></svg><span>Download</span></button>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 6px; border: 1px solid transparent; background: var(--primary, #0e6d8f); color: var(--primary-text, #f7fcfd); font-family: \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, sans-serif; font-size: 12.5px; font-weight: 600; line-height: 1; cursor: pointer; transition: background 140ms cubic-bezier(0.16, 1, 0.3, 1), transform 80ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-btn-primary:hover { background: var(--primary-hover, #0a5a77); } .ds-btn-primary:active { transform: translateY(0.5px); } .ds-btn-primary:focus-visible { outline: 2px solid var(--focus, #0e6d8f); outline-offset: 2px; }"
+    },
+    {
+      "name": "Secondary & Tool Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Neutral utility button with an active Cerulean Channel soft state for toggles.",
+      "html": "<div style=\"display:flex;gap:6px;\"><button type=\"button\" class=\"ds-btn-tool\">Rescan</button><button type=\"button\" class=\"ds-btn-tool is-active\">Compact</button></div>",
+      "css": ".ds-btn-tool { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border, #cbdbe1); background: var(--surface-2, #e5eff2); color: var(--text-2, #375361); font-family: \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, sans-serif; font-size: 12px; font-weight: 500; line-height: 1; cursor: pointer; transition: background 140ms cubic-bezier(0.16, 1, 0.3, 1), border-color 140ms cubic-bezier(0.16, 1, 0.3, 1), color 140ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-btn-tool:hover { background: var(--hover, rgba(16,34,42,0.055)); border-color: var(--border-strong, #aec5ce); color: var(--text, #10222a); } .ds-btn-tool.is-active { background: var(--primary-soft, rgba(14,109,143,0.11)); border-color: var(--primary-border, rgba(14,109,143,0.34)); color: var(--primary, #0e6d8f); font-weight: 600; } .ds-btn-tool:focus-visible { outline: 2px solid var(--focus, #0e6d8f); outline-offset: 2px; }"
+    },
+    {
+      "name": "Search Input Field",
+      "kind": "input",
+      "refersTo": "input-field",
+      "description": "On-demand media filter field featuring cerulean caret and focus ring.",
+      "html": "<div class=\"ds-search-wrap\"><span class=\"ds-search-ic\"><svg width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"11\" cy=\"11\" r=\"6.5\"/><path d=\"m20 20-4.2-4.2\"/></svg></span><input type=\"search\" class=\"ds-search-input\" placeholder=\"Search media, title, URL…\" /></div>",
+      "css": ".ds-search-wrap { position: relative; display: flex; align-items: center; max-width: 320px; } .ds-search-ic { position: absolute; left: 10px; color: var(--text-3, #4a6775); pointer-events: none; display: grid; place-items: center; } .ds-search-input { width: 100%; height: 30px; padding: 0 28px 0 30px; border-radius: 6px; border: 1px solid var(--field-border, #b5cad3); background: var(--field, #ffffff); color: var(--text, #10222a); caret-color: var(--primary, #0e6d8f); font-family: \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, sans-serif; font-size: 12.5px; transition: border-color 140ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-search-input::placeholder { color: var(--text-3, #4a6775); } .ds-search-input:focus { border-color: var(--focus, #0e6d8f); } .ds-search-input:focus-visible { outline: 2px solid var(--focus, #0e6d8f); outline-offset: 1px; }"
+    },
+    {
+      "name": "Format Variant Select",
+      "kind": "input",
+      "refersTo": "select-variant",
+      "description": "Platform-native select control with balanced vertical padding and tabular numerals.",
+      "html": "<select class=\"ds-select\" aria-label=\"Quality\"><option>1440p60 · H.264 · ~9.7 GB</option><option>1080p60 · VP9 · ~5.2 GB</option><option>720p · H.264 · ~2.1 GB</option></select>",
+      "css": ".ds-select { height: 30px; min-width: 220px; padding: 6px 8px 6px 9px; border-radius: 6px; border: 1px solid var(--field-border, #b5cad3); background-color: var(--field, #ffffff); color: var(--text, #10222a); font-family: \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, sans-serif; font-size: 12px; font-weight: 500; line-height: 16px; font-variant-numeric: tabular-nums; cursor: pointer; transition: border-color 140ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-select:hover { border-color: var(--primary-border, rgba(14,109,143,0.34)); } .ds-select:focus-visible { outline: 2px solid var(--focus, #0e6d8f); outline-offset: 2px; }"
+    },
+    {
+      "name": "Connection Status Chip",
+      "kind": "chip",
+      "refersTo": "chip-connected",
+      "description": "Non-color-redundant pill pairing shape and border pattern with Harbor Green or Maritime Coral status.",
+      "html": "<div style=\"display:flex;gap:8px;align-items:center;\"><span class=\"ds-chip ds-chip-ok\"><span class=\"ds-dot\"></span>Connected · v1.4.3</span><span class=\"ds-chip ds-chip-bad\"><span class=\"ds-dot\"></span>Prism Plus off</span></div>",
+      "css": ".ds-chip { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 9px; border-radius: 999px; font-family: \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, sans-serif; font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; } .ds-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; } .ds-chip-ok { background: var(--ok-bg, rgba(28,160,112,0.12)); border: 1px solid var(--ok-border, rgba(19,111,78,0.32)); color: var(--ok, #136f4e); } .ds-chip-ok .ds-dot { background: var(--ok-dot, #1ca070); } .ds-chip-bad { background: var(--bad-bg, rgba(220,69,69,0.11)); border: 1px dashed var(--bad-border, rgba(184,50,50,0.34)); color: var(--bad, #b83232); } .ds-chip-bad .ds-dot { background: var(--bad-dot, #dc4545); border-radius: 2px; }"
+    },
+    {
+      "name": "Media Chart Plate",
+      "kind": "card",
+      "refersTo": "card-media",
+      "description": "Full-frame bordered media card showing thumbnail well, tabular metadata, and state-encoded perimeter.",
+      "html": "<article class=\"ds-media\"><div class=\"ds-media-top\"><div class=\"ds-thumb\"><span class=\"ds-thumb-badge\">14:28</span></div><div class=\"ds-media-info\"><span class=\"ds-media-name\">Oceanographic Bridge Telemetry Stream</span><div class=\"ds-meta-row\"><span class=\"ds-pill-type\">HLS</span><span>1440p · 4 tracks</span></div></div></div></article>",
+      "css": ".ds-media { display: flex; flex-direction: column; gap: 8px; padding: 10px 11px; border-radius: 9px; background: var(--surface, #fafdfd); border: 1px solid var(--border, #cbdbe1); color: var(--text, #10222a); font-family: \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, sans-serif; transition: border-color 140ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 140ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-media:hover { border-color: var(--border-strong, #aec5ce); box-shadow: var(--shadow-row-hover, 0 2px 8px rgba(16,34,42,0.08)); } .ds-media-top { display: flex; align-items: center; gap: 10px; } .ds-thumb { position: relative; width: 68px; height: 40px; border-radius: 6px; background: var(--surface-sunken, #dce8ec); border: 1px solid var(--border, #cbdbe1); flex: none; } .ds-thumb-badge { position: absolute; right: 3px; bottom: 3px; padding: 1px 4px; border-radius: 3px; background: rgba(12,22,27,0.88); color: #edf5f7; font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; } .ds-media-info { min-width: 0; display: flex; flex-direction: column; gap: 4px; } .ds-media-name { font-size: 13px; font-weight: 600; letter-spacing: -0.01em; color: var(--text, #10222a); } .ds-meta-row { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-2, #375361); font-variant-numeric: tabular-nums; } .ds-pill-type { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 4px; background: var(--surface-2, #e5eff2); border: 1px solid var(--border, #cbdbe1); color: var(--text, #10222a); font-size: 10.5px; font-weight: 700; }"
+    },
+    {
+      "name": "Error Toast",
+      "kind": "custom",
+      "refersTo": "toast-error",
+      "description": "High-contrast error toast with dedicated light and Night-Bridge dark surface tokens.",
+      "html": "<div class=\"ds-toast-bad\" role=\"status\"><span>Download failed — Prism Plus unreachable</span><button type=\"button\" class=\"ds-toast-undo\">Retry</button></div>",
+      "css": ".ds-toast-bad { display: inline-flex; align-items: center; gap: 8px; padding: 8px 13px; border-radius: 8px; background: var(--toast-bad-bg, #a82828); border: 1px solid var(--toast-bad-border, #8c1f1f); color: var(--toast-bad-text, #ffffff); font-family: \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, sans-serif; font-size: 12px; font-weight: 600; box-shadow: var(--shadow-menu, 0 10px 28px rgba(16,34,42,0.16)); } .ds-toast-undo { border: 0; background: rgba(255,255,255,0.18); color: inherit; padding: 3px 8px; border-radius: 5px; font-size: 11.5px; font-weight: 700; cursor: pointer; } .ds-toast-undo:hover { background: rgba(255,255,255,0.28); } .ds-toast-undo:focus-visible { outline: 2px solid var(--focus, #5cc2e3); outline-offset: 2px; }"
+    },
+    {
+      "name": "Depth-Tier Quality Gauge",
+      "kind": "custom",
+      "description": "Signature 4-bar ascending signal gauge encoding stream resolution across monotonic tiers.",
+      "html": "<div style=\"display:flex;gap:14px;align-items:center;\"><span class=\"ds-depth-gauge ds-tier-4\" title=\"1440p+\"><i class=\"on\"></i><i class=\"on\"></i><i class=\"on\"></i><i class=\"on\"></i></span><span class=\"ds-depth-gauge ds-tier-3\" title=\"1080p\"><i class=\"on\"></i><i class=\"on\"></i><i class=\"on\"></i><i></i></span><span class=\"ds-depth-gauge ds-tier-2\" title=\"720p\"><i class=\"on\"></i><i class=\"on\"></i><i></i><i></i></span><span class=\"ds-depth-gauge ds-tier-1\" title=\"SD\"><i class=\"on\"></i><i></i><i></i><i></i></span></div>",
+      "css": ".ds-depth-gauge { display: inline-flex; align-items: flex-end; gap: 2px; height: 18px; padding: 1px 2px; } .ds-depth-gauge i { display: block; width: 3px; border-radius: 1.5px; background: var(--border, #cbdbe1); transition: background 140ms cubic-bezier(0.16, 1, 0.3, 1); } .ds-depth-gauge i:nth-child(1) { height: 5px; } .ds-depth-gauge i:nth-child(2) { height: 8px; } .ds-depth-gauge i:nth-child(3) { height: 12px; } .ds-depth-gauge i:nth-child(4) { height: 16px; } .ds-depth-gauge.ds-tier-4 i.on { background: var(--primary, #0e6d8f); } .ds-depth-gauge.ds-tier-3 i.on { background: var(--ok, #136f4e); } .ds-depth-gauge.ds-tier-2 i.on { background: var(--text-2, #375361); } .ds-depth-gauge.ds-tier-1 i.on { background: var(--text-3, #4a6775); }"
+    },
+    {
+      "name": "Committed Maritime Header",
+      "kind": "nav",
+      "description": "Deep Atlantic-slate top band with 2px cerulean horizon rule anchoring every surface.",
+      "html": "<header class=\"ds-hdr\"><span class=\"ds-hdr-tile\"><svg width=\"17\" height=\"17\" viewBox=\"0 0 64 64\" fill=\"none\" aria-hidden=\"true\"><path d=\"M29.4 10.2a3 3 0 0 1 5.2 0l19.2 35.8a3 3 0 0 1-2.6 4.4H12.8a3 3 0 0 1-2.6-4.4z\" stroke=\"currentColor\" stroke-width=\"2.6\" stroke-linejoin=\"round\"/><path d=\"M18.5 38.5 45.5 29.5\" stroke=\"currentColor\" stroke-opacity=\".72\" stroke-width=\"2.4\" stroke-linecap=\"round\"/></svg></span><div class=\"ds-hdr-brand\"><span class=\"ds-hdr-title\">Prism Plus</span><span class=\"ds-hdr-sub\">youtube.com</span></div></header>",
+      "css": ".ds-hdr { display: flex; align-items: center; gap: 10px; padding: 12px 14px; background: var(--hdr-bg, #16303d); color: var(--hdr-text, #f3f8fa); border-bottom: 2px solid var(--hdr-rule, #2489ab); font-family: \"Segoe UI Variable Text\", \"Segoe UI\", system-ui, sans-serif; } .ds-hdr-tile { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; background: var(--hdr-tile-bg, rgba(255,255,255,0.11)); border: 1px solid var(--hdr-tile-border, rgba(255,255,255,0.22)); color: var(--hdr-text, #f3f8fa); } .ds-hdr-brand { display: flex; flex-direction: column; } .ds-hdr-title { font-size: 14px; font-weight: 700; letter-spacing: -0.015em; line-height: 1.2; } .ds-hdr-sub { font-size: 11.5px; color: var(--hdr-sub, #b1cbd6); margin-top: 1px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Day/Night Bridge Chart",
+    "overview": "Prism Plus borrows the disciplined clarity of hydrographic and marine navigation charts—calibrated equally for bright daylight scanning and low-light bridge watches. Instead of stark white cards over pitch-black chrome, the extension pairs pale sea-salt paper (`Daylight Chart`) with muted twilight maritime slate (`Night-Bridge`), anchored by an always-committed deep Atlantic-slate header band and a `2px` cerulean horizon rule.\n\nEvery surface is engineered for high-velocity operational triage: verify desktop connection status, scan stream titles and tabular format specs (`1440p60 · H.264 · ~9.7 GB`), confirm resolution tier via the 4-bar depth gauge, and dispatch a single-click download. Depth relies on crisp tonal stepping and clean 1px full-frame solid or dashed borders rather than heavy drop shadows, neon accents, or thick accent side-bars.",
+    "keyCharacteristics": [
+      "Calibrated Dual-Polarity Bridge: Automatic `prefers-color-scheme` switching between glare-free Daylight Chart paper surfaces and low-glare Night-Bridge twilight slate, with explicit `data-theme` override support for preview fixtures.",
+      "Anchored Maritime Header: A deep Atlantic-slate header (`#16303d` light / `#10191e` dark) underlined by a crisp `2px` cerulean horizon rule (`#2489ab` / `#38a8cc`) grounds the popup, options hero, and in-page video menu alike.",
+      "Full-Frame Solid & Dashed State Encoding: Media plates, alerts, and status chips communicate normal, warning/DRM, error, and checking states through complete 1px perimeter strokes (`solid`, `dashed`, `dotted`) paired with iconography and explicit text labels—never color alone.",
+      "Tabular Precision & Exponential Motion: Aligned numerals (`tabular-nums`) keep resolutions, durations, and counts rock-steady, while interactions snap cleanly on an exponential deceleration curve (`cubic-bezier(0.16, 1, 0.3, 1)`)."
+    ],
+    "rules": [
+      {
+        "name": "The Day/Night Bridge Calibration Rule",
+        "body": "Never use pure `#000000` backgrounds or stark `#ffffff` page canvases; ground every surface in calibrated slate or sea-salt tones that sustain `>= 4.5:1` contrast across primary text, metadata, and error toasts.",
+        "section": "colors"
+      },
+      {
+        "name": "The Semantic Restraint Rule",
+        "body": "Harbor Green, Beacon Amber, and Maritime Coral carry operational meaning only; never apply status colors to decorative badges, branding, or standard interactive chrome.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Numerals Rule",
+        "body": "Apply `font-variant-numeric: tabular-nums` (`.tnum`) to every resolution, duration badge, bitrate, file size, version string, media count badge, and numeric input so scanning rows never jitters horizontally.",
+        "section": "typography"
+      },
+      {
+        "name": "The Local Stack Rule",
+        "body": "Rely strictly on local system font stacks with zero external font fetches so MV3 extension popups, options sheets, and injected Shadow DOM menus render instantaneously offline.",
+        "section": "typography"
+      },
+      {
+        "name": "The Tonal Plane First Rule",
+        "body": "Establish hierarchy through background stepping (`--bg` -> `--surface` -> `--surface-2`) and `1px` borders before reaching for shadows.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Scoped Frosted Glass Rule",
+        "body": "Reserve `backdrop-filter: blur(14px) saturate(135%)` strictly for the in-page floating video button over video frames; keep extension popup and options surfaces opaque and glare-free.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep the Atlantic-slate header (`#16303d` light / `#10191e` dark) and `2px` cerulean horizon border anchored across every extension surface.",
+      "Do pair color changes with non-color cues (`dashed` or `dotted` full-frame borders, square vs round dots, explicit badges, icons, or bar counts in `.depth-gauge`).",
+      "Do preserve `tabular-nums` (`.tnum`) on all resolutions, sizes, durations, counts, and numeric settings inputs.",
+      "Do rely on platform-native `<select>` arrows with centered vertical padding (`line-height` + balanced top/bottom padding) and `caret-color: var(--primary)` on text fields.",
+      "Do maintain `>= 4.5:1` contrast across both Daylight Chart and Night-Bridge modes, including dedicated `.toast.bad` surfaces."
+    ],
+    "donts": [
+      "Don't add thick `3px` left-edge accent stripes (`border-left: 3px`) to media cards or banners; use complete `1px` solid or dashed perimeter borders.",
+      "Don't introduce pure `#000000` dark surfaces, glaring `#ffffff` popup backgrounds, purple/neon gradients, or decorative emoji icons.",
+      "Don't load remote fonts or external stylesheet/icon CDNs inside MV3 extension surfaces.",
+      "Don't apply `backdrop-filter` blur inside the popup or Options sheet; reserve translucent glass solely for the in-page floating video overlay.",
+      "Don't hide routine media specs (codec, bitrate, estimated size, or duration) behind hover-only tooltips when the user needs single-glance triage."
+    ]
+  }
+}
