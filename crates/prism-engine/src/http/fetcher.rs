@@ -409,6 +409,12 @@ impl HttpFetcher {
                         content_md5: None,
                     });
                 }
+                // Some signed CDN links and free-tier file hosts refuse ranged requests with
+                // 403/400/405/501 while serving 200 OK to a plain GET. Fall back once before
+                // giving up (Cloudflare `cf-mitigated: challenge` was already handled above).
+                400 | 403 | 405 | 501 if use_ranges => {
+                    use_ranges = false;
+                }
                 416 if use_ranges => {
                     if header_string(&headers, header::CONTENT_RANGE)
                         .and_then(|v| parse_unsatisfied_range(&v))

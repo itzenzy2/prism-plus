@@ -76,8 +76,12 @@ export async function maybeHandOff({ candidate, req, incognito }: HandOffInput):
       ? cookieHeaderFor(finalUrl, incognito, req && req.url === finalUrl ? req.cookie : undefined, capture)
       : Promise.resolve(undefined),
   ]);
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...(req?.headers ?? {}) };
   if (req?.origin) headers.Origin = req.origin;
+  const target = finalUrl ?? url;
+  if (req?.authorization && sameOrigin(req.url, target)) {
+    headers.Authorization = req.authorization;
+  }
   const msg: DownloadRequest = {
     type: 'download',
     url,

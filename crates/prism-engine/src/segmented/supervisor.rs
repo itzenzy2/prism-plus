@@ -90,7 +90,11 @@ pub(crate) async fn supervise<FF: FetcherFactory>(
     let mut learned = ctx.host_limits.limit(&ctx.host);
     let mut ramp = params.initial.clamp(1, requested);
     let mut hold_until: Option<Instant> = None;
-    let mut probe_backoff = PROBE_UP_FIRST;
+    let mut probe_backoff = if learned.is_some_and(|l| l <= 1) {
+        RATE_LIMITED_PROBE
+    } else {
+        PROBE_UP_FIRST
+    };
     let mut probe_up_at = learned.map(|_| Instant::now() + probe_backoff);
     let mut last_error: Option<EngineError> = None;
     let mut fatal: Option<EngineError> = None;
@@ -152,7 +156,10 @@ pub(crate) async fn supervise<FF: FetcherFactory>(
                 let exit = joined.unwrap_or_else(|e| WorkerExit::Fatal(EngineError::internal(format!("worker panicked: {e}"))));
                 match exit {
                     WorkerExit::Idle | WorkerExit::Retired | WorkerExit::Stopped => {}
-                    WorkerExit::Refused { retry_after } => {
+                    WorkerExit::Refused {
+                        retry_after,
+                        rate_limited,
+                    } => {
                         let working = ctx.connected.load(Ordering::Acquire).max(1);
                         if working < cap {
                             learned = Some(working);
@@ -160,8 +167,8 @@ pub(crate) async fn supervise<FF: FetcherFactory>(
                             ctx.job.emit(DownloadEvent::ServerLimitDetected { connections: working as u32 });
                             tracing::info!(host = %ctx.host, connections = working, "server connection limit detected");
                         }
-                        // Rate limiting (Retry-After) punishes eager probing: back off longer.
-                        if retry_after.is_some() {
+                        // Rate limiting (HTTP 429 or Retry-After) punishes eager probing: back off longer.
+                        if rate_limited || retry_after.is_some() {
                             probe_backoff = probe_backoff.max(RATE_LIMITED_PROBE);
                         }
                         let wait = retry_after.unwrap_or(Duration::ZERO).max(probe_backoff);
@@ -195,13 +202,13 @@ pub(crate) async fn supervise<FF: FetcherFactory>(
                     }
                     ctx.stop.cancel();
                 }
-                // Periodically try one more connection than the detected limit.
+                // Periodically try one more connection than the detected limit. Keep the
+                // persisted host limit untouched until an extra connection actually succeeds.
                 if let (Some(l), Some(at)) = (learned, probe_up_at)
                     && now >= at
                     && l < requested
                 {
                     learned = Some(l + 1);
-                    ctx.host_limits.record(&ctx.host, l + 1);
                     probe_up_at = Some(now + probe_backoff);
                 }
             }

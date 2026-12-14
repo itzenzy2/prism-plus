@@ -12,7 +12,7 @@ pub(crate) mod hls;
 pub(crate) mod limits;
 mod remux;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 use reqwest::header::{self, HeaderMap};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::backoff::Backoff;
@@ -59,6 +61,8 @@ pub(crate) struct MediaSegment {
     /// Byte range `[start, end)` within `url`.
     pub range: Option<(u64, u64)>,
     pub key: Option<KeyRef>,
+    /// `true` for initialization sections (`EXT-X-MAP` / DASH `Initialization`).
+    pub is_init: bool,
 }
 
 /// What a track carries.
@@ -275,10 +279,21 @@ struct MediaInner {
     active: HashSet<usize>,
     done_bytes: u64,
     done_count: usize,
+    streamed_until: usize,
+    streamed_parts: Vec<String>,
+    streamed_bytes: u64,
 }
 
 impl MediaProgress {
-    fn new(plan: &MediaPlan, work_dir: PathBuf, done: Vec<bool>, done_bytes: u64) -> Self {
+    fn new(
+        plan: &MediaPlan,
+        work_dir: PathBuf,
+        done: Vec<bool>,
+        done_bytes: u64,
+        streamed_until: usize,
+        streamed_parts: Vec<String>,
+        streamed_bytes: u64,
+    ) -> Self {
         let done_count = done.iter().filter(|d| **d).count();
         Self {
             downloaded: AtomicU64::new(done_bytes),
@@ -287,6 +302,9 @@ impl MediaProgress {
                 active: HashSet::new(),
                 done_bytes,
                 done_count,
+                streamed_until,
+                streamed_parts,
+                streamed_bytes,
             }),
             tracks: plan.tracks.iter().map(|t| t.id.clone()).collect(),
             counts: plan
@@ -297,6 +315,17 @@ impl MediaProgress {
             work_dir,
             kind: plan.kind,
         }
+    }
+
+    fn record_streamed_part(&self, new_until: usize, part_name: String, added_bytes: u64) {
+        let mut g = self.lock();
+        g.streamed_until = g.streamed_until.max(new_until);
+        g.streamed_parts.push(part_name);
+        g.streamed_bytes = g.streamed_bytes.saturating_add(added_bytes);
+    }
+
+    fn streamed_parts(&self) -> Vec<String> {
+        self.lock().streamed_parts.clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MediaInner> {
@@ -338,14 +367,22 @@ impl MediaProgress {
     }
 
     pub(crate) fn resume_state(&self, job: &JobShared) -> Option<ResumeState> {
-        let completed: Vec<u32> = self
-            .lock()
-            .done
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| **d)
-            .map(|(i, _)| i as u32)
-            .collect();
+        let (completed, streamed_until, streamed_parts, streamed_bytes) = {
+            let g = self.lock();
+            let completed: Vec<u32> = g
+                .done
+                .iter()
+                .enumerate()
+                .filter(|(i, d)| **d && (*i < g.streamed_until || seg_file(&self.work_dir, *i).is_file()))
+                .map(|(i, _)| i as u32)
+                .collect();
+            (
+                completed,
+                g.streamed_until as u32,
+                g.streamed_parts.clone(),
+                g.streamed_bytes,
+            )
+        };
         let m = job.meta();
         Some(ResumeState {
             version: RESUME_STATE_VERSION,
@@ -369,6 +406,9 @@ impl MediaProgress {
                 segment_counts: self.counts.clone(),
                 completed,
                 work_dir: self.work_dir.clone(),
+                streamed_until,
+                streamed_parts,
+                streamed_bytes,
             }),
         })
     }
@@ -395,8 +435,299 @@ impl MediaProgress {
     }
 }
 
-fn seg_file(work_dir: &Path, global: usize) -> PathBuf {
+pub(crate) fn seg_file(work_dir: &Path, global: usize) -> PathBuf {
     work_dir.join(format!("seg-{global:06}.bin"))
+}
+
+/// Bounded in-memory sliding window coordinating parallel segment fetchers and the in-order
+/// live `ffmpeg` pipe feeder.
+struct LiveQueue {
+    inner: Mutex<LiveQueueInner>,
+    space_notify: Notify,
+    feeder_notify: Notify,
+    max_buffer_bytes: usize,
+    max_window_ahead: usize,
+}
+
+struct LiveQueueInner {
+    queue: VecDeque<usize>,
+    next_to_feed: usize,
+    ready: BTreeMap<usize, Vec<u8>>,
+    buffered_bytes: usize,
+    disk_ready: HashSet<usize>,
+    workers_done: bool,
+}
+
+impl LiveQueue {
+    fn new(
+        queue: VecDeque<usize>,
+        next_to_feed: usize,
+        disk_ready: HashSet<usize>,
+        max_buffer_bytes: usize,
+        max_window_ahead: usize,
+    ) -> Self {
+        Self {
+            inner: Mutex::new(LiveQueueInner {
+                queue,
+                next_to_feed,
+                ready: BTreeMap::new(),
+                buffered_bytes: 0,
+                disk_ready,
+                workers_done: false,
+            }),
+            space_notify: Notify::new(),
+            feeder_notify: Notify::new(),
+            max_buffer_bytes,
+            max_window_ahead,
+        }
+    }
+
+    /// Claims the next segment index for a worker. Always allows `front <= next_to_feed` so
+    /// head-of-line segments can never deadlock even if the buffer is full.
+    async fn pop_for_worker(&self, stop: &CancellationToken) -> Option<usize> {
+        loop {
+            if stop.is_cancelled() {
+                return None;
+            }
+            let notified = self.space_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut g = self.inner.lock().expect("live queue lock");
+                let &front = g.queue.front()?;
+                let must_allow = front <= g.next_to_feed;
+                let within_window = front < g.next_to_feed.saturating_add(self.max_window_ahead)
+                    && g.buffered_bytes < self.max_buffer_bytes;
+                if must_allow || within_window {
+                    return g.queue.pop_front();
+                }
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = stop.cancelled() => return None,
+            }
+        }
+    }
+
+    fn push_ready(&self, idx: usize, data: Vec<u8>) {
+        let mut g = self.inner.lock().expect("live queue lock");
+        g.buffered_bytes = g.buffered_bytes.saturating_add(data.len());
+        g.ready.insert(idx, data);
+        drop(g);
+        self.feeder_notify.notify_one();
+    }
+
+    fn mark_workers_done(&self) {
+        self.inner.lock().expect("live queue lock").workers_done = true;
+        self.feeder_notify.notify_waiters();
+    }
+}
+
+struct FeederOutcome {
+    part_name: Option<String>,
+    streamed_until: usize,
+    streamed_bytes_added: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_live_feeder(
+    live: Arc<LiveQueue>,
+    ffmpeg: PathBuf,
+    ext: &'static str,
+    plan: MediaPlan,
+    work_dir: PathBuf,
+    part_index: usize,
+    initial_streamed_until: usize,
+    faststart: bool,
+    stop: CancellationToken,
+    job: Arc<JobShared>,
+) -> Result<FeederOutcome, EngineError> {
+    let part_name = format!("part-{part_index:04}.mp4");
+    let part_path = work_dir.join(&part_name);
+    let init_cache_path = work_dir.join("init-latest.bin");
+    let total = plan.total_segments();
+
+    let mut muxer: Option<remux::LivePipeMuxer> = None;
+    let mut streamed_bytes_added = 0u64;
+    let mut consumed_disk_segs: Vec<usize> = Vec::new();
+    let mut fed_until = initial_streamed_until;
+
+    enum NextItem {
+        Ram(usize, Vec<u8>),
+        Disk(usize),
+        Wait,
+        Done,
+    }
+
+    loop {
+        if matches!(
+            job.stop_reason(),
+            Some(StopReason::Cancel { delete_file: true })
+        ) {
+            break;
+        }
+        let notified = live.feeder_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let next = {
+            let mut g = live.inner.lock().expect("live queue lock");
+            let idx = g.next_to_feed;
+            if idx >= total {
+                NextItem::Done
+            } else if g.disk_ready.remove(&idx) {
+                NextItem::Disk(idx)
+            } else if let Some(data) = g.ready.remove(&idx) {
+                g.buffered_bytes = g.buffered_bytes.saturating_sub(data.len());
+                NextItem::Ram(idx, data)
+            } else if g.workers_done {
+                NextItem::Done
+            } else {
+                NextItem::Wait
+            }
+        };
+        match next {
+            NextItem::Done => break,
+            NextItem::Wait => {
+                tokio::select! {
+                    _ = notified => {}
+                    _ = stop.cancelled() => {
+                        if matches!(
+                            job.stop_reason(),
+                            Some(StopReason::Cancel { delete_file: true })
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            }
+            NextItem::Disk(idx) => {
+                let data = tokio::fs::read(seg_file(&work_dir, idx))
+                    .await
+                    .map_err(|e| EngineError::from_io(&e, 0))?;
+                consumed_disk_segs.push(idx);
+                let is_init = plan.tracks[0].segments[idx].is_init;
+                if is_init {
+                    let p = init_cache_path.clone();
+                    let bytes = data.clone();
+                    tokio::task::spawn_blocking(move || write_segment(&p, &bytes))
+                        .await
+                        .map_err(EngineError::internal)?
+                        .map_err(|e| EngineError::from_io(&e, data.len() as u64))?;
+                }
+                if muxer.is_none() {
+                    let mut m =
+                        remux::LivePipeMuxer::spawn(&ffmpeg, ext, &part_path, faststart).await?;
+                    if idx > 0 && !is_init && init_cache_path.is_file() {
+                        let init_bytes = tokio::fs::read(&init_cache_path)
+                            .await
+                            .map_err(|e| EngineError::from_io(&e, 0))?;
+                        m.write_all(&init_bytes).await?;
+                    }
+                    muxer = Some(m);
+                }
+                if let Err(e) = muxer.as_mut().expect("muxer spawned").write_all(&data).await {
+                    if let Some(m) = muxer.take() {
+                        m.abort();
+                    }
+                    return Err(e);
+                }
+                streamed_bytes_added = streamed_bytes_added.saturating_add(data.len() as u64);
+                fed_until = idx + 1;
+                {
+                    let mut g = live.inner.lock().expect("live queue lock");
+                    g.next_to_feed = fed_until;
+                }
+                live.space_notify.notify_waiters();
+            }
+            NextItem::Ram(idx, data) => {
+                live.space_notify.notify_waiters();
+                let is_init = plan.tracks[0].segments[idx].is_init;
+                if is_init {
+                    let p = init_cache_path.clone();
+                    let bytes = data.clone();
+                    tokio::task::spawn_blocking(move || write_segment(&p, &bytes))
+                        .await
+                        .map_err(EngineError::internal)?
+                        .map_err(|e| EngineError::from_io(&e, data.len() as u64))?;
+                }
+                if muxer.is_none() {
+                    let mut m =
+                        remux::LivePipeMuxer::spawn(&ffmpeg, ext, &part_path, faststart).await?;
+                    if idx > 0 && !is_init && init_cache_path.is_file() {
+                        let init_bytes = tokio::fs::read(&init_cache_path)
+                            .await
+                            .map_err(|e| EngineError::from_io(&e, 0))?;
+                        m.write_all(&init_bytes).await?;
+                    }
+                    muxer = Some(m);
+                }
+                if let Err(e) = muxer.as_mut().expect("muxer spawned").write_all(&data).await {
+                    if let Some(m) = muxer.take() {
+                        m.abort();
+                    }
+                    return Err(e);
+                }
+                streamed_bytes_added = streamed_bytes_added.saturating_add(data.len() as u64);
+                fed_until = idx + 1;
+                {
+                    let mut g = live.inner.lock().expect("live queue lock");
+                    g.next_to_feed = fed_until;
+                }
+                live.space_notify.notify_waiters();
+            }
+        }
+    }
+
+    if matches!(
+        job.stop_reason(),
+        Some(StopReason::Cancel { delete_file: true })
+    ) {
+        if let Some(m) = muxer {
+            m.abort();
+        }
+        return Ok(FeederOutcome {
+            part_name: None,
+            streamed_until: initial_streamed_until,
+            streamed_bytes_added: 0,
+        });
+    }
+
+    let finalized_part = if let Some(m) = muxer {
+        m.finish().await?;
+        Some(part_name)
+    } else {
+        None
+    };
+
+    // Segments now safely inside the finalized MP4 part can be removed from disk.
+    for idx in consumed_disk_segs {
+        let _ = std::fs::remove_file(seg_file(&work_dir, idx));
+    }
+
+    // Flush any remaining out-of-order RAM segments to disk so pause/error loses zero work.
+    let leftover: Vec<(usize, Vec<u8>)> = {
+        let mut g = live.inner.lock().expect("live queue lock");
+        g.buffered_bytes = 0;
+        std::mem::take(&mut g.ready).into_iter().collect()
+    };
+    if !leftover.is_empty() {
+        let wd = work_dir.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            for (idx, data) in leftover {
+                write_segment(&seg_file(&wd, idx), &data)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(EngineError::internal)?
+        .map_err(|e| EngineError::from_io(&e, 0))?;
+    }
+
+    Ok(FeederOutcome {
+        part_name: finalized_part,
+        streamed_until: fed_until,
+        streamed_bytes_added,
+    })
 }
 
 /// Shared state of the segment workers.
@@ -406,6 +737,7 @@ struct Fetch {
     plan: MediaPlan,
     progress: Arc<MediaProgress>,
     queue: Mutex<VecDeque<usize>>,
+    live: Option<Arc<LiveQueue>>,
     keys: tokio::sync::Mutex<HashMap<Url, [u8; 16]>>,
     limiters: Vec<Arc<RateLimiter>>,
     work_dir: PathBuf,
@@ -535,8 +867,15 @@ impl Fetch {
             if stop.is_cancelled() {
                 return Ok(());
             }
-            let Some(global) = self.queue.lock().expect("media queue").pop_front() else {
-                return Ok(());
+            let global = match &self.live {
+                Some(live) => match live.pop_for_worker(&stop).await {
+                    Some(g) => g,
+                    None => return Ok(()),
+                },
+                None => match self.queue.lock().expect("media queue").pop_front() {
+                    Some(g) => g,
+                    None => return Ok(()),
+                },
             };
             let (t, s) = self.plan.locate(global);
             let seg = self.plan.tracks[t].segments[s].clone();
@@ -575,13 +914,18 @@ impl Fetch {
                     }
                 }
             };
-            let path = seg_file(&self.work_dir, global);
             let len = data.len() as u64;
-            tokio::task::spawn_blocking(move || write_segment(&path, &data))
-                .await
-                .map_err(EngineError::internal)?
-                .map_err(|e| EngineError::from_io(&e, len))?;
-            self.progress.finish(global, Some(len));
+            if let Some(live) = &self.live {
+                self.progress.finish(global, Some(len));
+                live.push_ready(global, data);
+            } else {
+                let path = seg_file(&self.work_dir, global);
+                tokio::task::spawn_blocking(move || write_segment(&path, &data))
+                    .await
+                    .map_err(EngineError::internal)?
+                    .map_err(|e| EngineError::from_io(&e, len))?;
+                self.progress.finish(global, Some(len));
+            }
         }
     }
 }
@@ -745,60 +1089,102 @@ async fn run_inner(
     }
     let ffmpeg = remux::ffmpeg_path(cfg.ffmpeg_path.as_deref());
     let can_remux = req.remux && remux::available(&ffmpeg).await;
+    let faststart = cfg.mp4_faststart;
 
     // Destination and work directory.
-    let (final_path, work_dir, done) = match resume.filter(|r| r.kind == ResumeKind::Media) {
-        Some(r) => {
-            let m = r.media.clone().ok_or_else(|| {
-                fail(EngineError::InvalidResumeState {
-                    message: "media state missing".into(),
-                })
-            })?;
-            let ids: Vec<String> = plan.tracks.iter().map(|t| t.id.clone()).collect();
-            let counts: Vec<u32> = plan
-                .tracks
-                .iter()
-                .map(|t| t.segments.len() as u32)
-                .collect();
-            if ids != m.tracks || counts != m.segment_counts {
-                return Err(Box::new((EngineError::ValidatorMismatch, Some(r))));
-            }
-            std::fs::create_dir_all(&m.work_dir).map_err(|e| fail(EngineError::from_io(&e, 0)))?;
-            let mut done = vec![false; plan.total_segments()];
-            for &i in &m.completed {
-                if let Some(d) = done.get_mut(i as usize)
-                    && seg_file(&m.work_dir, i as usize).is_file()
-                {
+    let (final_path, work_dir, done, streamed_until, streamed_parts, streamed_bytes) =
+        match resume.filter(|r| r.kind == ResumeKind::Media) {
+            Some(r) => {
+                let m = r.media.clone().ok_or_else(|| {
+                    fail(EngineError::InvalidResumeState {
+                        message: "media state missing".into(),
+                    })
+                })?;
+                let ids: Vec<String> = plan.tracks.iter().map(|t| t.id.clone()).collect();
+                let counts: Vec<u32> = plan
+                    .tracks
+                    .iter()
+                    .map(|t| t.segments.len() as u32)
+                    .collect();
+                if ids != m.tracks || counts != m.segment_counts {
+                    return Err(Box::new((EngineError::ValidatorMismatch, Some(r))));
+                }
+                std::fs::create_dir_all(&m.work_dir)
+                    .map_err(|e| fail(EngineError::from_io(&e, 0)))?;
+                let total = plan.total_segments();
+                let streamed_until = (m.streamed_until as usize).min(total);
+                if streamed_until > 0 {
+                    if !can_remux || plan.tracks.len() != 1 {
+                        return Err(fail(EngineError::InvalidResumeState {
+                            message: "cannot resume streamed MP4 parts without ffmpeg".into(),
+                        }));
+                    }
+                    if m.streamed_parts.is_empty()
+                        || !m
+                            .streamed_parts
+                            .iter()
+                            .all(|p| m.work_dir.join(p).is_file())
+                    {
+                        return Err(fail(EngineError::InvalidResumeState {
+                            message: "streamed media part file is missing".into(),
+                        }));
+                    }
+                }
+                let mut done = vec![false; total];
+                for d in done.iter_mut().take(streamed_until) {
                     *d = true;
                 }
+                for &i in &m.completed {
+                    let idx = i as usize;
+                    if idx >= streamed_until
+                        && let Some(d) = done.get_mut(idx)
+                        && seg_file(&m.work_dir, idx).is_file()
+                    {
+                        *d = true;
+                    }
+                }
+                (
+                    r.final_path,
+                    m.work_dir,
+                    done,
+                    streamed_until,
+                    m.streamed_parts,
+                    m.streamed_bytes,
+                )
             }
-            (r.final_path, m.work_dir, done)
-        }
-        None => {
-            let ext = match (can_remux, kind) {
-                (true, _) | (false, MediaKind::Dash) => "mp4",
-                _ => "ts",
-            };
-            let name = match &req.destination.file_name {
-                Some(n) if !n.trim().is_empty() => filename::sanitize(n),
-                _ => filename::sanitize(&format!("{}.{ext}", plan.name)),
-            };
-            std::fs::create_dir_all(&req.destination.dir)
-                .map_err(|e| fail(EngineError::from_io(&e, 0)))?;
-            let (final_path, work_dir) = claim_work_dir(
-                &req.destination.dir,
-                &name,
-                &cfg.temp_suffix,
-                req.destination.conflict,
-            )
-            .map_err(fail)?;
-            let total = plan.total_segments();
-            (final_path, work_dir, vec![false; total])
-        }
-    };
-    let done_bytes: u64 = done
+            None => {
+                let ext = match (can_remux, kind) {
+                    (true, _) | (false, MediaKind::Dash) => "mp4",
+                    _ => "ts",
+                };
+                let name = match &req.destination.file_name {
+                    Some(n) if !n.trim().is_empty() => filename::sanitize(n),
+                    _ => filename::sanitize(&format!("{}.{ext}", plan.name)),
+                };
+                std::fs::create_dir_all(&req.destination.dir)
+                    .map_err(|e| fail(EngineError::from_io(&e, 0)))?;
+                let (final_path, work_dir) = claim_work_dir(
+                    &req.destination.dir,
+                    &name,
+                    &cfg.temp_suffix,
+                    req.destination.conflict,
+                )
+                .map_err(fail)?;
+                let total = plan.total_segments();
+                (
+                    final_path,
+                    work_dir,
+                    vec![false; total],
+                    0,
+                    Vec::new(),
+                    0,
+                )
+            }
+        };
+    let disk_done_bytes: u64 = done
         .iter()
         .enumerate()
+        .skip(streamed_until)
         .filter(|(_, d)| **d)
         .filter_map(|(i, _)| {
             std::fs::metadata(seg_file(&work_dir, i))
@@ -806,11 +1192,15 @@ async fn run_inner(
                 .map(|m| m.len())
         })
         .sum();
+    let done_bytes = streamed_bytes.saturating_add(disk_done_bytes);
     let progress = Arc::new(MediaProgress::new(
         &plan,
         work_dir.clone(),
         done.clone(),
         done_bytes,
+        streamed_until,
+        streamed_parts.clone(),
+        streamed_bytes,
     ));
     {
         let mut m = job.meta();
@@ -841,22 +1231,67 @@ async fn run_inner(
     job.set_state(DownloadState::Downloading);
 
     // Parallel segment download.
+    // Single-track remuxable streams pipe in-order segments directly into ffmpeg while
+    // downloading (zero intermediate segment flood / track0.ts copy, ~1x disk space).
+    let use_live_pipe = can_remux && plan.tracks.len() == 1;
     let mut limiters = vec![job.limiter.clone()];
     limiters.extend(extra_limiters);
     limiters.push(engine.global.clone());
     let before = progress.downloaded();
+    let pending: VecDeque<usize> = done
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !**d)
+        .map(|(i, _)| i)
+        .collect();
+    let stop = job.stop.child_token();
+
+    let (live, mut feeder) = if use_live_pipe {
+        let disk_ready: HashSet<usize> = done
+            .iter()
+            .enumerate()
+            .skip(streamed_until)
+            .filter(|(_, d)| **d)
+            .map(|(i, _)| i)
+            .collect();
+        let max_buffer_bytes = (cfg.memory_budget.saturating_mul(2)).clamp(64 << 20, 256 << 20);
+        let max_window_ahead = (connections * 4).max(16);
+        let live = Arc::new(LiveQueue::new(
+            pending.clone(),
+            streamed_until,
+            disk_ready,
+            max_buffer_bytes,
+            max_window_ahead,
+        ));
+        let part_index = streamed_parts.len();
+        let handle = tokio::spawn(run_live_feeder(
+            live.clone(),
+            ffmpeg.clone(),
+            plan.tracks[0].ext,
+            plan.clone(),
+            work_dir.clone(),
+            part_index,
+            streamed_until,
+            faststart,
+            stop.clone(),
+            job.clone(),
+        ));
+        (Some(live), Some(handle))
+    } else {
+        (None, None)
+    };
+
     let fetch = Arc::new(Fetch {
         client,
         headers,
         plan: plan.clone(),
         progress: progress.clone(),
-        queue: Mutex::new(
-            done.iter()
-                .enumerate()
-                .filter(|(_, d)| !**d)
-                .map(|(i, _)| i)
-                .collect(),
-        ),
+        queue: Mutex::new(if live.is_some() {
+            VecDeque::new()
+        } else {
+            pending
+        }),
+        live: live.clone(),
         keys: tokio::sync::Mutex::new(HashMap::new()),
         limiters,
         work_dir: work_dir.clone(),
@@ -864,13 +1299,13 @@ async fn run_inner(
         max_retries: req.max_retries.unwrap_or(cfg.max_retries),
         job: job.clone(),
     });
-    let stop = job.stop.child_token();
     let mut workers = tokio::task::JoinSet::new();
     for _ in 0..connections {
         workers.spawn(fetch.clone().worker(stop.clone()));
     }
     let mut meter_tick = tokio::time::interval(Duration::from_millis(250));
     let mut error: Option<EngineError> = None;
+    let mut feeder_outcome: Option<FeederOutcome> = None;
     while !workers.is_empty() {
         tokio::select! {
             Some(r) = workers.join_next() => {
@@ -880,12 +1315,46 @@ async fn run_inner(
                     stop.cancel();
                 }
             }
+            r = async { feeder.as_mut().expect("checked").await }, if feeder.is_some() => {
+                feeder = None;
+                match r.unwrap_or_else(|e| Err(EngineError::internal(format!("remux feeder panicked: {e}")))) {
+                    Ok(outcome) => feeder_outcome = Some(outcome),
+                    Err(e) => {
+                        error.get_or_insert(e);
+                        stop.cancel();
+                    }
+                }
+            }
             _ = meter_tick.tick() => {
                 let active = progress.lock().active.len() as u32;
                 job.update_rates(progress.downloaded(), progress.total_estimate(), active, connections as u32);
             }
         }
     }
+    if let Some(live) = &live {
+        live.mark_workers_done();
+    }
+    if let Some(handle) = feeder.take() {
+        match handle
+            .await
+            .unwrap_or_else(|e| Err(EngineError::internal(format!("remux feeder panicked: {e}"))))
+        {
+            Ok(outcome) => feeder_outcome = Some(outcome),
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(outcome) = feeder_outcome
+        && let Some(part_name) = outcome.part_name
+    {
+        progress.record_streamed_part(
+            outcome.streamed_until,
+            part_name,
+            outcome.streamed_bytes_added,
+        );
+    }
+
     let state = progress.resume_state(job);
     if let Some(e) = error {
         return Err(Box::new((e, state)));
@@ -894,25 +1363,91 @@ async fn run_inner(
         return Err(Box::new((stopped(job), state)));
     }
 
-    // Merge.
-    job.set_state(DownloadState::Merging);
-    let plan2 = plan.clone();
-    let wd = work_dir.clone();
-    let tracks = tokio::task::spawn_blocking(move || concat_tracks(&plan2, &wd))
-        .await
-        .map_err(|e| Box::new((EngineError::internal(e), state.clone())))?
-        .map_err(|e| Box::new((EngineError::from_io(&e, 0), state.clone())))?;
+    // Finalize / Merge.
     let mut warning = None;
     let mut extra_files = Vec::new();
-    let output = if can_remux {
+    let output = if use_live_pipe {
+        let parts: Vec<PathBuf> = progress
+            .streamed_parts()
+            .into_iter()
+            .map(|p| work_dir.join(p))
+            .collect();
+        match parts.as_slice() {
+            [single] => {
+                job.set_state(DownloadState::Finalizing);
+                place(single, &final_path, req.destination.conflict)
+                    .map_err(|e| Box::new((e, state.clone())))?
+            }
+            many if !many.is_empty() => {
+                job.start_merge();
+                let tmp = part_path_for(&final_path, ".remux.mp4");
+                let job_p = job.clone();
+                tokio::select! {
+                    r = remux::concat_mp4_parts(
+                        &ffmpeg,
+                        many,
+                        &work_dir,
+                        &tmp,
+                        faststart,
+                        move |done, total| job_p.update_merge_progress(done, total),
+                    ) => r.map_err(|e| Box::new((e, state.clone())))?,
+                    _ = job.stop.cancelled() => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(Box::new((stopped(job), state)));
+                    }
+                }
+                place(&tmp, &final_path, req.destination.conflict)
+                    .map_err(|e| Box::new((e, state.clone())))?
+            }
+            _ => {
+                return Err(Box::new((
+                    EngineError::Remux {
+                        message: "live remux produced no output parts".into(),
+                    },
+                    state,
+                )));
+            }
+        }
+    } else if can_remux {
+        // Dual-track (e.g. DASH video+audio or HLS separate audio): pipe segments directly into
+        // ffmpeg without writing intermediate track0.*/track1.* files.
+        job.start_merge();
+        let mut slices = Vec::with_capacity(plan.tracks.len());
+        let mut start = 0usize;
+        for track in &plan.tracks {
+            slices.push(remux::TrackSlice {
+                start,
+                count: track.segments.len(),
+                ext: track.ext,
+            });
+            start += track.segments.len();
+        }
         let tmp = part_path_for(&final_path, ".remux.mp4");
+        let job_p = job.clone();
         tokio::select! {
-            r = remux::mux(&ffmpeg, &tracks, &tmp) => r.map_err(|e| Box::new((e, state.clone())))?,
-            _ = job.stop.cancelled() => return Err(Box::new((stopped(job), state))),
+            r = remux::mux_from_segments(
+                &ffmpeg,
+                &slices,
+                &work_dir,
+                &tmp,
+                faststart,
+                move |done, total| job_p.update_merge_progress(done, total),
+            ) => r.map_err(|e| Box::new((e, state.clone())))?,
+            _ = job.stop.cancelled() => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Box::new((stopped(job), state)));
+            }
         }
         place(&tmp, &final_path, req.destination.conflict)
             .map_err(|e| Box::new((e, state.clone())))?
     } else {
+        job.set_state(DownloadState::Merging);
+        let plan2 = plan.clone();
+        let wd = work_dir.clone();
+        let tracks = tokio::task::spawn_blocking(move || concat_tracks(&plan2, &wd))
+            .await
+            .map_err(|e| Box::new((EngineError::internal(e), state.clone())))?
+            .map_err(|e| Box::new((EngineError::from_io(&e, 0), state.clone())))?;
         warning = Some(if req.remux {
             "ffmpeg was not found; the stream was saved without remuxing".to_string()
         } else {

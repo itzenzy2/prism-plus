@@ -1056,6 +1056,54 @@ async fn browser_downloads_only_a_browser_can_get_are_left_to_it() {
         .unwrap();
     assert!(!info.probing);
     assert_eq!(info.size, Some(200_000));
+
+    // Redirect to a direct CDN URL (`finalUrl`) when the CDN has no cookies (`finalUrlCookies: ""`),
+    // or when the redirect is same-origin (`finalUrlCookies` omitted): Prism must use `finalUrl`
+    // rather than re-hitting the original gated `url`.
+    let cdn_url = server.url("/file/redirected.zip?size=123456&seed=7");
+    let reply = core
+        .handle(serde_json::json!({
+            "id": "2",
+            "type": "download",
+            "url": server.url("/challenge"),
+            "finalUrl": cdn_url,
+            "filename": "redirected.zip",
+            "cookies": "cf_clearance=x",
+            "finalUrlCookies": "",
+            "userAgent": "TestBrowser/1.0",
+            "method": "GET",
+            "source": "capture",
+        }))
+        .await;
+    assert_eq!(reply["accepted"], true, "should capture finalUrl: {reply}");
+    let info2 = core
+        .pending_capture(reply["downloadId"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(info2.size, Some(123_456));
+
+    // Cross-origin redirect to a cookie-less CDN (`localhost` vs `127.0.0.1`) must also use
+    // `finalUrl` without leaking the original site's cookies.
+    let cdn_cross_origin = cdn_url.replace("127.0.0.1", "localhost");
+    let reply = core
+        .handle(serde_json::json!({
+            "id": "3",
+            "type": "download",
+            "url": server.url("/status/403"),
+            "finalUrl": cdn_cross_origin,
+            "filename": "redirected-cdn.zip",
+            "cookies": "secret_site_cookie=1",
+            "finalUrlCookies": "",
+            "userAgent": "TestBrowser/1.0",
+            "method": "GET",
+            "source": "capture",
+        }))
+        .await;
+    assert_eq!(reply["accepted"], true, "should capture cross-origin finalUrl: {reply}");
+    let info3 = core
+        .pending_capture(reply["downloadId"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(info3.size, Some(123_456));
+
     core.shutdown().await;
 }
 

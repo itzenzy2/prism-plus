@@ -434,7 +434,7 @@ const Row = memo(function Row({ id, index, top, cols, selected, fresh, compact, 
               {left}
               {!compact && <span>{bytesLine(item, progress)}</span>}
             </div>
-            <ProgressBar value={status === "processing" ? null : p.fraction} state={sv.bar} label={t("{name} progress", { name: item.fileName })} />
+            <ProgressBar value={status === "processing" ? (progress?.fraction ?? null) : p.fraction} state={sv.bar} label={t("{name} progress", { name: item.fileName })} />
           </div>
         );
       }

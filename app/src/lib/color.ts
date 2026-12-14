@@ -107,15 +107,15 @@ function shiftHue(rgb: Rgb, by: number): Rgb {
 }
 
 /** The themes' surfaces (tokens.css): the table sheet and the raised cards. */
-const SURFACE = { dark: hexToRgb("#0d0e13"), light: hexToRgb("#fbfbfd") };
-const RAISED = { dark: hexToRgb("#14151c"), light: hexToRgb("#ffffff") };
-const INK = hexToRgb("#111318");
+const SURFACE = { dark: hexToRgb("#0f0f12"), light: hexToRgb("#fafafa") };
+const RAISED = { dark: hexToRgb("#16161a"), light: hexToRgb("#ffffff") };
+const INK = hexToRgb("#09090b");
 const WHITE: Rgb = [255, 255, 255];
 
 /** Black or white text, whichever reads better on this fill. */
 export function inkOn(hex: string): string {
   const c = hexToRgb(hex);
-  return contrast(c, WHITE) >= contrast(c, INK) ? "#ffffff" : "#111318";
+  return contrast(c, WHITE) >= contrast(c, INK) ? "#ffffff" : "#09090b";
 }
 
 /** The accent tokens for one picked colour: text in the accent at least 4.5:1 on the theme's

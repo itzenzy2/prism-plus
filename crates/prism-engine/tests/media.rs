@@ -549,3 +549,221 @@ async fn dash_real_stream_mux_with_ffmpeg() {
         "{streams:?}"
     );
 }
+
+fn ffprobe_duration(path: &Path) -> f64 {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(0.0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_live_stream_pause_and_resume_with_remux() {
+    if !ffmpeg_available() {
+        eprintln!("SKIPPED: ffmpeg not found");
+        return;
+    }
+    let src = tempfile::tempdir().unwrap();
+    ffmpeg(
+        src.path(),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=12:size=320x240:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=12",
+            "-c:v",
+            "mpeg2video",
+            "-c:a",
+            "aac",
+            "-f",
+            "hls",
+            "-hls_time",
+            "2",
+            "-hls_list_size",
+            "0",
+            "-hls_segment_filename",
+            "seg%d.ts",
+            "index.m3u8",
+        ],
+    );
+    let segments: Vec<Bytes> = sorted_files(src.path(), "seg")
+        .iter()
+        .map(|p| Bytes::from(std::fs::read(p).unwrap()))
+        .collect();
+    let total_segs = segments.len();
+    assert!(total_segs >= 6, "expected >=6 segments, got {total_segs}");
+    let total_bytes: usize = segments.iter().map(|s| s.len()).sum();
+
+    let fixture = HlsFixture {
+        variants: vec![HlsVariant {
+            bandwidth: 500_000,
+            resolution: Some((320, 240)),
+            segments,
+            init: None,
+        }],
+        audio: None,
+        segment_duration: 2.0,
+        media_sequence: 0,
+        key: None,
+        explicit_iv: None,
+        byte_ranges: false,
+        encrypt_init: false,
+    };
+    let srv = server(ServerConfig {
+        hls: Some(fixture),
+        ..Default::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = media_request(&srv.url("/hls/master.m3u8"), dir.path(), true);
+    // Throttle so the download takes ~4 seconds, letting us reliably pause mid-stream.
+    req.speed_limit = (total_bytes / 4).max(16 * 1024) as u64;
+    req.connections = 2;
+    let h = engine().start_media(req.clone(), None, vec![]);
+    // Wait until at least 2 segments are downloaded (so part-0000.mp4 has been started),
+    // then pause before all segments complete.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let snap = h.snapshot();
+        let done_count = snap
+            .segments
+            .iter()
+            .filter(|s| s.status == prism_engine::SegmentStatus::Done)
+            .count();
+        if done_count >= 2 || snap.state.is_terminal() || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let state = h.pause().await.expect("resume state");
+    assert_eq!(h.state(), DownloadState::Paused);
+    assert_eq!(state.kind, ResumeKind::Media);
+    let media = state.media.clone().unwrap();
+    assert!(
+        !media.completed.is_empty() && media.completed.len() < total_segs,
+        "expected partial completion, got {}/{total_segs}",
+        media.completed.len()
+    );
+    // Live pipe must never create an intermediate track0.ts copy.
+    assert!(!media.work_dir.join("track0.ts").exists());
+    if media.streamed_until > 0 {
+        assert_eq!(media.streamed_parts, vec!["part-0000.mp4".to_string()]);
+        assert!(media.work_dir.join("part-0000.mp4").is_file());
+    }
+
+    let state = ResumeState::from_json(&state.to_json()).unwrap();
+    srv.reset_stats();
+    req.speed_limit = 0;
+    let done = wait(&engine().start_media(req, Some(state), vec![]), 120)
+        .await
+        .unwrap();
+    assert_eq!(done.path, dir.path().join("master.mp4"));
+    assert!(done.warning.is_none());
+    let refetched = srv
+        .stats()
+        .requests
+        .iter()
+        .filter(|r| r.uri.contains("/seg"))
+        .count();
+    assert_eq!(
+        refetched,
+        total_segs - media.completed.len(),
+        "completed/streamed segments must not be downloaded again"
+    );
+    let streams = ffprobe_streams(&done.path);
+    assert!(
+        streams.contains(&"video".to_string()) && streams.contains(&"audio".to_string()),
+        "{streams:?}"
+    );
+    let dur = ffprobe_duration(&done.path);
+    assert!(dur >= 11.0, "expected ~12s duration, got {dur}s");
+    // Work directory must be cleaned up.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_live_stream_cancel_cleans_up_work_dir() {
+    if !ffmpeg_available() {
+        eprintln!("SKIPPED: ffmpeg not found");
+        return;
+    }
+    let src = tempfile::tempdir().unwrap();
+    ffmpeg(
+        src.path(),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=10:size=320x240:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=10",
+            "-c:v",
+            "mpeg2video",
+            "-c:a",
+            "aac",
+            "-f",
+            "hls",
+            "-hls_time",
+            "2",
+            "-hls_list_size",
+            "0",
+            "-hls_segment_filename",
+            "seg%d.ts",
+            "index.m3u8",
+        ],
+    );
+    let segments: Vec<Bytes> = sorted_files(src.path(), "seg")
+        .iter()
+        .map(|p| Bytes::from(std::fs::read(p).unwrap()))
+        .collect();
+    let total_bytes: usize = segments.iter().map(|s| s.len()).sum();
+    let fixture = HlsFixture {
+        variants: vec![HlsVariant {
+            bandwidth: 500_000,
+            resolution: Some((320, 240)),
+            segments,
+            init: None,
+        }],
+        audio: None,
+        segment_duration: 2.0,
+        media_sequence: 0,
+        key: None,
+        explicit_iv: None,
+        byte_ranges: false,
+        encrypt_init: false,
+    };
+    let srv = server(ServerConfig {
+        hls: Some(fixture),
+        ..Default::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = media_request(&srv.url("/hls/master.m3u8"), dir.path(), true);
+    req.speed_limit = (total_bytes / 5).max(8 * 1024) as u64;
+    req.connections = 2;
+    let h = engine().start_media(req, None, vec![]);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let work = dir.path().join("master.mp4.prismpart.d");
+    assert!(work.is_dir(), "{}", work.display());
+    h.cancel(true);
+    assert_eq!(wait(&h, 15).await.unwrap_err(), EngineError::Cancelled);
+    assert!(!work.exists(), "work dir should be deleted on cancel");
+}

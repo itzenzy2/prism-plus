@@ -1511,10 +1511,24 @@ impl Core {
                 let Some(url) = s("url").or_else(|| s("finalUrl")) else {
                     return fail("bad_request", "missing url".into());
                 };
-                // When the browser followed a cross-origin redirect, use the final URL with its cookies.
-                let (url, cookies) = match (s("finalUrl"), s("finalUrlCookies")) {
-                    (Some(final_url), Some(c)) => (final_url, Some(c)),
-                    _ => (url, s("cookies")),
+                // Always prefer the resolved post-redirect `finalUrl` when present (so Prism hits
+                // the direct CDN/signed link instead of re-hitting a Cloudflare or one-time redirect
+                // gate). Same-origin redirects keep `cookies`; cross-origin redirects use ONLY
+                // `finalUrlCookies` (or None when the CDN has no cookies) so credentials never leak.
+                let (url, cookies) = match s("finalUrl") {
+                    Some(final_url) => {
+                        let same_origin = url::Url::parse(&url)
+                            .ok()
+                            .zip(url::Url::parse(&final_url).ok())
+                            .is_some_and(|(a, b)| a.origin() == b.origin());
+                        let final_cookies = if same_origin {
+                            s("finalUrlCookies").or_else(|| s("cookies"))
+                        } else {
+                            s("finalUrlCookies")
+                        };
+                        (final_url, final_cookies)
+                    }
+                    None => (url, s("cookies")),
                 };
                 // A name the browser gave without an extension gets the type's (#121).
                 let mime = s("mime");

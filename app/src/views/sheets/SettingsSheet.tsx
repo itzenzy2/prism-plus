@@ -631,7 +631,7 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
 // ---- sections with more logic -------------------------------------------------------
 
 const ACCENTS = [
-  ["prism", "Prism", "#6461f2", "#5653ea"],
+  ["prism", "Carbon", "#f4f4f5", "#18181b"],
   ["cyan", tk("Cyan"), "#36c5e6", "#0b7fa0"],
   ["emerald", tk("Emerald"), "#2fc489", "#087f53"],
   ["amber", tk("Amber"), "#f2b54a", "#a86200"],
@@ -1533,7 +1533,7 @@ function About() {
   return (
     <div className="about">
       <BrandTile size={72} />
-      <h2>Prism</h2>
+      <h2>Prism Plus</h2>
       <p className="text-secondary">{t("Version {version}", { version })}</p>
       <div className="inline" style={{ justifyContent: "center" }}>
         <button type="button" className="btn" onClick={() => void checkForUpdates(true)}>

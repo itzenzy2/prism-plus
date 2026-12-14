@@ -186,7 +186,11 @@ pub(crate) enum WorkerExit {
     /// The job is stopping.
     Stopped,
     /// The server refused the connection (connection-limit signal).
-    Refused { retry_after: Option<Duration> },
+    Refused {
+        retry_after: Option<Duration>,
+        /// True when the refusal was an explicit rate limit (`429` or `Retry-After`).
+        rate_limited: bool,
+    },
     /// Too many consecutive failures without progress.
     GaveUp(EngineError),
     /// A fatal error: the download must stop.

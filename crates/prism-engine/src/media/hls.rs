@@ -308,7 +308,12 @@ pub(crate) fn build_track(
                     None => None,
                 };
                 budget.charge(&url)?;
-                segments.push(MediaSegment { url, range, key });
+                segments.push(MediaSegment {
+                    url,
+                    range,
+                    key,
+                    is_init: true,
+                });
             }
         }
         let url = join(&s.uri)?;
@@ -326,7 +331,12 @@ pub(crate) fn build_track(
             iv: iv.unwrap_or_else(|| sequence_iv(media.media_sequence + i as u64)),
         });
         budget.charge(&url)?;
-        segments.push(MediaSegment { url, range, key });
+        segments.push(MediaSegment {
+            url,
+            range,
+            key,
+            is_init: false,
+        });
     }
     let first = segments
         .first()

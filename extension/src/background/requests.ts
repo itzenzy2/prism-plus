@@ -18,8 +18,24 @@ export interface RequestInfo {
   referer?: string;
   origin?: string;
   cookie?: string;
+  authorization?: string;
+  /** Browser fetch/client-hint headers captured from the request so Prism matches the browser. */
+  headers?: Record<string, string>;
   ts: number;
 }
+
+const FORWARDED_HEADERS: readonly [string, string][] = [
+  ['accept', 'Accept'],
+  ['accept-language', 'Accept-Language'],
+  ['sec-ch-ua', 'Sec-Ch-Ua'],
+  ['sec-ch-ua-mobile', 'Sec-Ch-Ua-Mobile'],
+  ['sec-ch-ua-platform', 'Sec-Ch-Ua-Platform'],
+  ['sec-fetch-dest', 'Sec-Fetch-Dest'],
+  ['sec-fetch-mode', 'Sec-Fetch-Mode'],
+  ['sec-fetch-site', 'Sec-Fetch-Site'],
+  ['sec-fetch-user', 'Sec-Fetch-User'],
+  ['upgrade-insecure-requests', 'Upgrade-Insecure-Requests'],
+];
 
 const TTL_MS = 60_000;
 const MAX_BY_URL = 400;
@@ -55,6 +71,11 @@ export function initRequestTracking(): void {
   api.webRequest.onSendHeaders.addListener(
     (d) => {
       const prev = byId.get(d.requestId);
+      const extraHeaders: Record<string, string> = {};
+      for (const [lower, canonical] of FORWARDED_HEADERS) {
+        const val = header(d.requestHeaders, lower);
+        if (val) extraHeaders[canonical] = val;
+      }
       const info: RequestInfo = {
         requestId: d.requestId,
         url: d.url,
@@ -65,6 +86,8 @@ export function initRequestTracking(): void {
         referer: header(d.requestHeaders, 'referer'),
         origin: header(d.requestHeaders, 'origin'),
         cookie: header(d.requestHeaders, 'cookie'),
+        authorization: header(d.requestHeaders, 'authorization'),
+        ...(Object.keys(extraHeaders).length ? { headers: extraHeaders } : {}),
         ts: Date.now(),
         ...(prev ? { originalUrl: prev.originalUrl ?? prev.url } : {}),
       };

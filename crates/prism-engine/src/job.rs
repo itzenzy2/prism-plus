@@ -49,6 +49,7 @@ pub(crate) struct JobMeta {
     pub resumable: bool,
     pub speed: u64,
     pub eta: Option<Duration>,
+    pub merge_fraction: Option<f64>,
     pub active: u32,
     pub target: u32,
     meter: SpeedMeter,
@@ -112,6 +113,7 @@ impl JobShared {
                 resumable: false,
                 speed: 0,
                 eta: None,
+                merge_fraction: None,
                 active: 0,
                 target: 0,
                 meter: SpeedMeter::default(),
@@ -195,6 +197,33 @@ impl JobShared {
         };
     }
 
+    /// Resets rate tracking when entering [`DownloadState::Merging`].
+    pub(crate) fn start_merge(&self) {
+        {
+            let mut m = self.meta();
+            m.meter = SpeedMeter::default();
+            m.speed = 0;
+            m.eta = None;
+            m.active = 0;
+            m.merge_fraction = Some(0.0);
+        }
+        self.set_state(DownloadState::Merging);
+    }
+
+    /// Updates remux/concat progress, throughput, and ETA during [`DownloadState::Merging`].
+    pub(crate) fn update_merge_progress(&self, done: u64, total: u64) {
+        let mut m = self.meta();
+        let speed = m.meter.update(done, Instant::now());
+        m.speed = speed;
+        if total > 0 {
+            let clamped = done.min(total);
+            m.merge_fraction = Some((clamped as f64 / total as f64).clamp(0.0, 1.0));
+            m.eta = (speed > 0).then(|| {
+                Duration::from_secs_f64(total.saturating_sub(clamped) as f64 / speed as f64)
+            });
+        }
+    }
+
     /// Builds a resume state from metadata and the given segments.
     pub(crate) fn build_resume(
         &self,
@@ -271,6 +300,7 @@ impl JobShared {
             final_url: m.final_url.clone(),
             elapsed: self.started.elapsed(),
             segments,
+            merge_fraction: m.merge_fraction,
         }
     }
 
@@ -291,6 +321,7 @@ impl JobShared {
             let mut m = self.meta();
             m.speed = 0;
             m.eta = None;
+            m.merge_fraction = None;
             m.active = 0;
         }
         self.set_state(state);

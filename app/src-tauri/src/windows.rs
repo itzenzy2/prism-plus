@@ -59,9 +59,12 @@ fn spec(kind: &str) -> Spec {
             ..s(640.0, 600.0, false, true, "Tools")
         },
         "addurl" => s(600.0, 300.0, true, false, "Add URL"),
-        "mini" => s(360.0, 220.0, true, false, "Prism Mini"),
-        "dropzone" => s(112.0, 112.0, true, false, "Prism Drop Zone"),
-        _ => s(720.0, 560.0, false, true, "Prism"),
+        "mini" => Spec {
+            min_size: Some((240.0, 44.0)),
+            ..s(360.0, 220.0, true, true, "Prism Plus Mini")
+        },
+        "dropzone" => s(112.0, 112.0, true, false, "Prism Plus Drop Zone"),
+        _ => s(720.0, 560.0, false, true, "Prism Plus"),
     }
 }
 
@@ -76,13 +79,14 @@ const TOP_UNTIL_FOCUSED: &[&str] = &["addurl", "batch"];
 pub const REMEMBER_POSITION: &[&str] = if cfg!(windows) {
     &[
         "capture", "batch", "video", "complete", "progress", "torrent", "model", "tools", "addurl",
+        "mini",
     ]
 } else {
     &[]
 };
 
 /// Windows (#102): of those, the ones that also come back at their last size.
-const REMEMBER_SIZE: &[&str] = &["progress"];
+const REMEMBER_SIZE: &[&str] = &["progress", "mini"];
 
 /// The window-state plugin keeps one entry per kind of window: `capture-<id>` → `capture`.
 /// (Before, every Download Details window kept its own entry, forever.)
@@ -306,6 +310,7 @@ fn create(app: &AppHandle, kind: &str, label: &str, route: &str) -> tauri::Resul
         .inner_size(width, height)
         .min_inner_size(min_w, min_h)
         .resizable(sp.resizable)
+        .maximizable(kind != "mini")
         .decorations(
             app.state::<Core>().settings().appearance.system_title_bar
                 && !matches!(kind, "mini" | "dropzone"),
@@ -342,6 +347,9 @@ fn create(app: &AppHandle, kind: &str, label: &str, route: &str) -> tauri::Resul
             }
         });
     }
+    if matches!(kind, "mini" | "dropzone") {
+        place_bottom_right(&window, kind == "dropzone");
+    }
     if REMEMBER_POSITION.contains(&kind) {
         // Where this kind of dialog was last closed, if that monitor is still there. On the main
         // thread: the plugin holds its state's lock while it moves the window, and its own event
@@ -359,11 +367,8 @@ fn create(app: &AppHandle, kind: &str, label: &str, route: &str) -> tauri::Resul
             back_to_own_size(&w, width, height);
         });
     }
-    if matches!(kind, "mini" | "dropzone") {
-        place_bottom_right(&window, kind == "dropzone");
-        if SHOW_ON_CREATE {
-            let _ = window.show();
-        }
+    if matches!(kind, "mini" | "dropzone") && SHOW_ON_CREATE {
+        let _ = window.show();
     }
     bring_app_forward(app, kind);
     // The page calls `show()` itself once it has rendered (no white flash). A webview that

@@ -24,10 +24,10 @@ describe("custom accent colours", () => {
     for (const hex of ["#0000fe", "#000000", "#ffffff", "#ffee00", "#6461f2", "#808080"]) {
       const dark = accentVars(hex, "dark");
       const light = accentVars(hex, "light");
-      expect(contrast(hexToRgb(dark["--accent"]!), hexToRgb("#14151c"))).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(hexToRgb(dark["--accent"]!), hexToRgb("#16161a"))).toBeGreaterThanOrEqual(4.5);
       expect(contrast(hexToRgb(light["--accent"]!), hexToRgb("#ffffff"))).toBeGreaterThanOrEqual(4.5);
-      expect(contrast(hexToRgb(dark["--accent-solid"]!), hexToRgb("#0d0e13"))).toBeGreaterThanOrEqual(2);
-      expect(contrast(hexToRgb(light["--accent-solid"]!), hexToRgb("#fbfbfd"))).toBeGreaterThanOrEqual(2);
+      expect(contrast(hexToRgb(dark["--accent-solid"]!), hexToRgb("#0f0f12"))).toBeGreaterThanOrEqual(2);
+      expect(contrast(hexToRgb(light["--accent-solid"]!), hexToRgb("#fafafa"))).toBeGreaterThanOrEqual(2);
       for (const vars of [dark, light]) {
         expect(vars["--accent-rgb"]).toMatch(/^\d{1,3} \d{1,3} \d{1,3}$/);
         expect(contrast(hexToRgb(vars["--accent-contrast"]!), hexToRgb(vars["--accent-solid"]!))).toBeGreaterThanOrEqual(3);
@@ -41,7 +41,7 @@ describe("custom accent colours", () => {
   });
 
   it("writes on a fill in black or white, whichever reads better", () => {
-    expect(inkOn("#ffee00")).toBe("#111318");
+    expect(inkOn("#ffee00")).toBe("#09090b");
     expect(inkOn("#0000fe")).toBe("#ffffff");
   });
 });

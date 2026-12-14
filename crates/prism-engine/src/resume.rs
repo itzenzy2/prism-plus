@@ -33,6 +33,14 @@ pub struct SegmentState {
     pub end: u64,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Resume data of an HLS/DASH job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaResumeState {
@@ -44,8 +52,18 @@ pub struct MediaResumeState {
     pub segment_counts: Vec<u32>,
     /// Global indices (track-major) of segments that are complete and on disk.
     pub completed: Vec<u32>,
-    /// Directory holding the downloaded segment files.
+    /// Directory holding the downloaded segment files (and any finalized streamed parts).
     pub work_dir: PathBuf,
+    /// Number of leading segments (`0..streamed_until`) already muxed in order into
+    /// `streamed_parts` by the live streaming pipe.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub streamed_until: u32,
+    /// Finalized MP4 part file names inside `work_dir` covering `0..streamed_until`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub streamed_parts: Vec<String>,
+    /// Total downloaded bytes represented by `streamed_parts` (for progress accounting on resume).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub streamed_bytes: u64,
 }
 
 /// Everything needed to resume a download in a new process. Produced by

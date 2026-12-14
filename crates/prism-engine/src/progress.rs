@@ -103,6 +103,9 @@ pub struct ProgressSnapshot {
     pub elapsed: Duration,
     /// Segments, sorted by start.
     pub segments: Vec<SegmentView>,
+    /// Progress fraction (`0.0..=1.0`) while [`DownloadState::Merging`] is running, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_fraction: Option<f64>,
 }
 
 /// Metadata learned from the first response.

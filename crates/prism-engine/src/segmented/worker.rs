@@ -167,6 +167,7 @@ impl<F: RangeFetcher> Worker<F> {
                     } else if self.fetcher.bounded()
                         && !a.race
                         && !ctx.few_requests.load(Ordering::Relaxed)
+                        && ctx.target.load(Ordering::Acquire) > 1
                     {
                         Some(end.min(cursor.saturating_add(self.request_size)))
                     } else {
@@ -270,10 +271,13 @@ impl<F: RangeFetcher> Worker<F> {
                     }
                 };
                 if limit_signal && others > 0 {
+                    let rate_limited = matches!(e.error, EngineError::Http { status: 429 })
+                        || e.retry_after.is_some();
                     self.set_connected(false);
                     self.release(Some(a), false);
                     return Some(WorkerExit::Refused {
                         retry_after: e.retry_after,
+                        rate_limited,
                     });
                 }
                 // The only connection was refused: a plain failure (fatal unless transient).
@@ -308,9 +312,10 @@ impl<F: RangeFetcher> Worker<F> {
                 reason: format!("{} (server does not support resuming)", e.error),
             });
         }
+        let rate_limited = matches!(e.error, EngineError::Http { status: 429 | 503 });
         let delay = match e.retry_after {
             Some(d) => d.min(MAX_RETRY_AFTER),
-            None if immediate => Duration::ZERO,
+            None if immediate && !rate_limited => Duration::ZERO,
             None => backoff.next_delay(),
         };
         ctx.job.emit(DownloadEvent::Retrying {

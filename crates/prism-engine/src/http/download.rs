@@ -339,7 +339,7 @@ async fn setup(
         Some(r) => (r.url.clone(), r.final_url.clone()),
         None => (req.url.clone(), None),
     };
-    let ctx = build_ctx(engine, req, url.clone(), final_url)?;
+    let mut ctx = build_ctx(engine, req, url.clone(), final_url)?;
     let host = host_key(&url);
     let permit = tokio::select! {
         p = engine.host_limits.acquire(&host) => p,
@@ -347,6 +347,13 @@ async fn setup(
     };
     let mut fetcher = HttpFetcher::new(ctx.clone(), 0);
     let (min_request, _) = engine.request_sizes(req.max_request_size);
+    // Links that expire within minutes (#199) and single-connection hosts (user-requested or
+    // learned via HostLimits) stream in one continuous request instead of 4 MiB slices.
+    let short_lived = super::expires_soon(&req.url);
+    let single_stream = short_lived
+        || engine.connections(req.connections) <= 1
+        || engine.host_limits.limit(&host).is_some_and(|l| l <= 1);
+    let first_chunk = (!single_stream).then_some(min_request);
     match resume {
         Some(state) => {
             setup_resume(
@@ -357,24 +364,33 @@ async fn setup(
                 permit,
                 fetcher,
                 state,
-                min_request,
+                first_chunk,
                 max_retries,
             )
             .await
         }
         None => {
             let use_ranges = req.method == HttpMethod::Get;
-            // A link that expires within minutes is read in one request from the start (#199).
-            let short_lived = super::expires_soon(&req.url);
-            let first_chunk = (!short_lived).then_some(min_request);
-            let probe = with_retries!(job, max_retries, fetcher.probe(first_chunk, use_ranges))
-                .map_err(|e| match e {
-                    // Refused at once: it ran out before the download started.
-                    EngineError::Http { status: 403 | 410 } if short_lived => {
-                        EngineError::LinkExpired
-                    }
-                    e => e,
-                })?;
+            let first = with_retries!(job, max_retries, fetcher.probe(first_chunk, use_ranges));
+            let probe = match first {
+                Err(EngineError::BrowserCheck | EngineError::Http { status: 403 })
+                    if req.http == crate::request::HttpPreference::Http1Only =>
+                {
+                    let mut req_auto = req.clone();
+                    req_auto.http = crate::request::HttpPreference::Auto;
+                    ctx = build_ctx(engine, &req_auto, url.clone(), None)?;
+                    fetcher = HttpFetcher::new(ctx.clone(), 0);
+                    with_retries!(job, max_retries, fetcher.probe(first_chunk, use_ranges))
+                }
+                other => other,
+            }
+            .map_err(|e| match e {
+                // Refused at once: it ran out before the download started.
+                EngineError::Http { status: 403 | 410 } if short_lived => {
+                    EngineError::LinkExpired
+                }
+                e => e,
+            })?;
             let (total, ranged) = match probe.mode {
                 ProbeMode::Ranged { total } => (Some(total), true),
                 ProbeMode::Single { size } => (size, false),
@@ -484,7 +500,7 @@ async fn setup_resume(
     permit: HostPermit,
     mut fetcher: HttpFetcher,
     state: ResumeState,
-    min_request: u64,
+    first_chunk: Option<u64>,
     max_retries: u32,
 ) -> Result<Setup, EngineError> {
     let total = state
@@ -537,7 +553,10 @@ async fn setup_resume(
                 .claim(seg, 0)
                 .ok_or_else(|| EngineError::internal("cannot claim segment"))?;
             let (_, pos, end) = table.bounds(seg);
-            let req_end = end.min(pos + min_request);
+            let req_end = match first_chunk {
+                Some(chunk) => end.min(pos + chunk),
+                None => end,
+            };
             table.set_request_end(seg, 0, req_end);
             let (stream, mut info) = with_retries!(
                 job,

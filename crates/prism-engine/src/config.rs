@@ -50,6 +50,10 @@ pub struct EngineConfig {
     pub host_limit_ttl: Duration,
     /// ffmpeg executable for HLS/DASH remuxing (`None` = `ffmpeg` on `PATH`).
     pub ffmpeg_path: Option<PathBuf>,
+    /// Rewrite MP4 outputs with `-movflags +faststart` after remuxing (default false).
+    /// Enabling faststart moves the `moov` atom to the start of the file for progressive
+    /// web streaming, at the cost of a full second read+write pass over the output file.
+    pub mp4_faststart: bool,
 }
 
 impl Default for EngineConfig {
@@ -72,6 +76,7 @@ impl Default for EngineConfig {
             max_connections_per_host: None,
             host_limit_ttl: Duration::from_secs(24 * 3600),
             ffmpeg_path: None,
+            mp4_faststart: false,
         }
     }
 }

@@ -125,7 +125,7 @@ impl Job {
                     eta_secs: s.eta.map(|d| d.as_secs()),
                     connections: s.active_connections,
                     detail,
-                    fraction: None,
+                    fraction: s.merge_fraction,
                 }
             }
             Job::Video(j) => j.progress(item),
@@ -357,6 +357,7 @@ pub(crate) fn engine_config(s: &Settings) -> EngineConfig {
             .then(|| s.connection.max_connections_per_host.min(u16::MAX as u32) as u16),
         ffmpeg_path: (!s.video.ffmpeg_path.trim().is_empty())
             .then(|| PathBuf::from(s.video.ffmpeg_path.trim())),
+        mp4_faststart: s.video.mp4_faststart,
         ..EngineConfig::default()
     }
 }
@@ -581,7 +582,19 @@ pub(crate) async fn probe(
         .file_name
         .as_deref()
         .is_some_and(crate::categories::is_binary_file_name);
-    match tokio::time::timeout(Duration::from_secs(20), core.0.engine.probe(&req)).await {
+    let first = tokio::time::timeout(Duration::from_secs(20), core.0.engine.probe(&req)).await;
+    // If the user's saved settings still force HTTP/1.1 and a WAF/CDN rejected the probe with
+    // 403 or a bot check, retry once over HTTP/2 (`Auto`) before declaring it browser-only.
+    let result = match first {
+        Ok(Err(EngineError::BrowserCheck | EngineError::Http { status: 403 }))
+            if req.http == HttpPreference::Http1Only =>
+        {
+            req.http = HttpPreference::Auto;
+            tokio::time::timeout(Duration::from_secs(20), core.0.engine.probe(&req)).await
+        }
+        other => other,
+    };
+    match result {
         Ok(Ok(p)) => Ok(ProbeResult {
             final_url: p.final_url.to_string(),
             file_name: p.file_name,

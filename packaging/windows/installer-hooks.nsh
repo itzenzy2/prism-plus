@@ -51,7 +51,7 @@ ShowInstDetails show
   WriteRegStr HKCU "Software\Classes\Prism.Magnet" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\Prism.Magnet\DefaultIcon" "" "$INSTDIR\prism.exe,0"
   WriteRegStr HKCU "Software\Classes\Prism.Magnet\shell\open\command" "" '"$INSTDIR\prism.exe" "%1"'
-  WriteRegStr HKCU "Software\Prism\Capabilities" "ApplicationName" "Prism"
+  WriteRegStr HKCU "Software\Prism\Capabilities" "ApplicationName" "Prism Plus"
   WriteRegStr HKCU "Software\Prism\Capabilities" "ApplicationDescription" "Download manager for files, videos and torrents"
   WriteRegStr HKCU "Software\Prism\Capabilities" "ApplicationIcon" "$INSTDIR\prism.exe,0"
   WriteRegStr HKCU "Software\Prism\Capabilities\URLAssociations" "magnet" "Prism.Magnet"

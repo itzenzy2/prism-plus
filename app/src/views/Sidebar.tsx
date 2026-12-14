@@ -137,7 +137,7 @@ export function Sidebar() {
       <div className="brand" data-tauri-drag-region>
         <BrandTile size={28} />
         <span className="brand__name" data-tauri-drag-region>
-          Prism
+          Prism <span className="brand__plus">Plus</span>
         </span>
         <button
           type="button"

@@ -354,6 +354,8 @@ export interface Settings {
     fileTemplate: string;
     /** Start playlist videos' file names with their position ("01 - Title"). */
     numberPlaylistVideos: boolean;
+    /** Rewrite remuxed MP4 files with -movflags +faststart (second pass; off by default). */
+    mp4Faststart?: boolean;
   };
   /** Models from Hugging Face. */
   huggingFace: {

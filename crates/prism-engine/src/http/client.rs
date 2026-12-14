@@ -91,7 +91,11 @@ pub(crate) fn build_client(spec: &ClientSpec) -> Result<reqwest::Client, EngineE
         .user_agent(spec.user_agent.clone());
     b = match spec.http {
         HttpPreference::Http1Only => b.http1_only(),
-        HttpPreference::Auto => b,
+        // Enable adaptive BDP flow-control windows (matches browsers on high-latency links
+        // instead of hyper's static window) and 64 KiB frames to cut H2 framing overhead.
+        HttpPreference::Auto => b
+            .http2_adaptive_window(true)
+            .http2_max_frame_size(Some(64 * 1024)),
         HttpPreference::Http3Experimental => {
             #[cfg(feature = "http3")]
             {

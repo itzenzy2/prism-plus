@@ -157,7 +157,7 @@
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);          /* entrances (expo-out)  */
   --ease-in: cubic-bezier(0.4, 0, 1, 1);              /* exits                 */
   --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);      /* looping / shimmer     */
-  --ease-spring: cubic-bezier(0.34, 1.36, 0.64, 1);   /* toggles, thumbs (gentle overshoot) */
+  --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);      /* crisp deceleration (expo-out) */
   --ease-linear: linear;
 
   /* ---- Blur levels (backdrop-filter) ------------------------------------
@@ -170,20 +170,18 @@
   --blur-xl: 64px;   /* floating mini window over arbitrary desktops        */
   --glass-saturate: 170%;
 
-  /* ---- Prism spectrum ----------------------------------------------------
-     The brand signature: one beam split into many. Used for connection /
-     segment bars (connection n → --spectrum-n), the logo, and celebratory
-     moments. NOT for generic UI chrome.                                    */
-  --spectrum-1: #8b7bff; /* violet  */
-  --spectrum-2: #6a8cff; /* indigo  */
-  --spectrum-3: #46a8ff; /* blue    */
-  --spectrum-4: #2fcbe6; /* cyan    */
-  --spectrum-5: #2ed3a9; /* teal    */
-  --spectrum-6: #7ad66a; /* green   */
-  --spectrum-7: #f2c14e; /* amber   */
-  --spectrum-8: #ff7f8f; /* rose    */
-  --gradient-prism: linear-gradient(90deg, #8b7bff 0%, #5d93ff 30%, #2fcbe6 58%, #7ad66a 80%, #f2c14e 100%);
-  --gradient-beam: linear-gradient(90deg, rgb(255 255 255 / 0) 0%, rgb(255 255 255 / 0.9) 100%);
+  /* ---- Prism Plus spectrum -----------------------------------------------
+     Restrained steel-monochrome ramp for multi-connection lane telemetry.   */
+  --spectrum-1: #e4e4e7;
+  --spectrum-2: #cbd5e1;
+  --spectrum-3: #93c5fd;
+  --spectrum-4: #7dd3fc;
+  --spectrum-5: #67e8f9;
+  --spectrum-6: #6ee7b7;
+  --spectrum-7: #a1a1aa;
+  --spectrum-8: #d4d4d8;
+  --gradient-prism: linear-gradient(90deg, #f4f4f5 0%, #a1a1aa 100%);
+  --gradient-beam: linear-gradient(90deg, rgb(255 255 255 / 0) 0%, rgb(255 255 255 / 0.85) 100%);
 }
 
 /* Density ------------------------------------------------------------------ */
@@ -193,73 +191,69 @@
 
 /* --------------------------------------------------------------------------
    2. DARK theme (default)
-   "Obsidian": near-black solids, cool neutral greys, glass for chrome.
+   "Carbon": pure neutral carbon solids, hairline borders, quiet chrome.
    -------------------------------------------------------------------------- */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* Canvas = the window background that glass refracts. The ambient field
-     is a few huge, very soft colour pools painted ONCE (cheap); it is what
-     makes the sidebar / toolbar glass read as glass rather than flat grey. */
-  --bg-canvas: #07080b;
-  --ambient-1: rgb(var(--accent-rgb) / 0.34);
-  --ambient-2: rgb(47 203 230 / 0.17);
-  --ambient-3: rgb(255 127 143 / 0.08);
+  --bg-canvas: #09090b;
+  --ambient-1: rgb(255 255 255 / 0.032);
+  --ambient-2: rgb(255 255 255 / 0.015);
+  --ambient-3: transparent;
   --bg-ambient:
-    radial-gradient(60% 55% at 0% 0%, var(--ambient-1) 0%, transparent 70%),
-    radial-gradient(45% 50% at 0% 100%, var(--ambient-2) 0%, transparent 70%),
-    radial-gradient(40% 40% at 55% 110%, var(--ambient-3) 0%, transparent 70%);
+    radial-gradient(75% 45% at 50% 0%, var(--ambient-1) 0%, transparent 72%),
+    radial-gradient(50% 45% at 0% 100%, var(--ambient-2) 0%, transparent 72%);
 
   /* Solid surfaces, ordered by elevation. */
-  --surface-sunken: #090a0e;   /* wells, inputs inside panels, track areas */
-  --surface-base: #0d0e13;     /* the content sheet (download table)        */
-  --surface-raised: #14151c;   /* cards, solid panels, table header         */
-  --surface-overlay: #1a1b23;  /* solid menus / popovers (no-blur fallback) */
-  --surface-inverse: #eceef4;
+  --surface-sunken: #0b0b0d;   /* wells, inputs inside panels, track areas */
+  --surface-base: #0f0f12;     /* the content sheet (download table)        */
+  --surface-raised: #16161a;   /* cards, solid panels, table header         */
+  --surface-overlay: #1d1d22;  /* solid menus / popovers (no-blur fallback) */
+  --surface-inverse: #f4f4f5;
 
   /* State layers — painted on top of any surface. */
   --state-hover: rgb(255 255 255 / 0.045);
   --state-pressed: rgb(255 255 255 / 0.08);
-  --state-selected: rgb(var(--accent-rgb) / 0.14);
-  --state-selected-hover: rgb(var(--accent-rgb) / 0.19);
-  --state-selected-border: rgb(var(--accent-rgb) / 0.32);
+  --state-selected: rgb(var(--accent-rgb) / 0.10);
+  --state-selected-hover: rgb(var(--accent-rgb) / 0.14);
+  --state-selected-border: rgb(var(--accent-rgb) / 0.24);
   --state-disabled-opacity: 0.4;
 
   /* Text */
-  --text-primary: #eceef4;     /* 16.6:1 on surface-base                     */
-  --text-secondary: #a3a7b5;   /*  8.0:1                                      */
-  --text-tertiary: #888da1;    /*  5.9:1 — AA for body text, 4.7:1 on glass   */
-  --text-disabled: #555a68;    /*  decorative / disabled only (exempt)        */
-  --text-inverse: #111318;
+  --text-primary: #f4f4f5;     /* 17.6:1 on surface-base                    */
+  --text-secondary: #a1a1aa;   /*  7.6:1                                     */
+  --text-tertiary: #84848e;    /*  5.2:1 — AA for body text on raised/base   */
+  --text-disabled: #52525b;    /*  decorative / disabled only (exempt)       */
+  --text-inverse: #09090b;
   --text-link: var(--accent);
 
   /* Lines */
-  --border-subtle: rgb(255 255 255 / 0.06);
-  --border-default: rgb(255 255 255 / 0.10);
-  --border-strong: rgb(255 255 255 / 0.16);
+  --border-subtle: rgb(255 255 255 / 0.065);
+  --border-default: rgb(255 255 255 / 0.105);
+  --border-strong: rgb(255 255 255 / 0.17);
   --border-focus: var(--accent);
-  --divider: rgb(255 255 255 / 0.055);
+  --divider: rgb(255 255 255 / 0.06);
 
   /* Controls */
-  --control-bg: rgb(255 255 255 / 0.06);
-  --control-bg-hover: rgb(255 255 255 / 0.09);
+  --control-bg: rgb(255 255 255 / 0.055);
+  --control-bg-hover: rgb(255 255 255 / 0.085);
   --control-bg-pressed: rgb(255 255 255 / 0.12);
-  --control-border: rgb(255 255 255 / 0.08);
-  --input-bg: rgb(0 0 0 / 0.28);
-  --input-border: rgb(255 255 255 / 0.10);
-  --track-bg: rgb(255 255 255 / 0.075);  /* progress / slider tracks */
+  --control-border: rgb(255 255 255 / 0.09);
+  --input-bg: rgb(0 0 0 / 0.32);
+  --input-border: rgb(255 255 255 / 0.11);
+  --track-bg: rgb(255 255 255 / 0.08);   /* progress / slider tracks */
   --switch-off: rgb(255 255 255 / 0.16);
   --scrollbar-thumb: rgb(255 255 255 / 0.14);
   --scrollbar-thumb-hover: rgb(255 255 255 / 0.24);
-  --scrim: rgb(3 4 8 / 0.55);           /* behind modal dialogs */
+  --scrim: rgb(0 0 0 / 0.62);            /* behind modal dialogs */
 
-  /* Semantic status colours (text/icon on dark surfaces) */
-  --success: #3dd68c;  --success-rgb: 61 214 140;
-  --warning: #f5b544;  --warning-rgb: 245 181 68;
-  --danger: #ff6b6b;   --danger-rgb: 255 107 107;
-  --info: #5cc8f0;     --info-rgb: 92 200 240;
-  --neutral: #8a8fa0;  --neutral-rgb: 138 143 160;
+  /* Semantic status colours (restrained for monochrome chrome) */
+  --success: #34d399;  --success-rgb: 52 211 153;
+  --warning: #eab308;  --warning-rgb: 234 179 8;
+  --danger: #f87171;   --danger-rgb: 248 113 113;
+  --info: #7dd3fc;     --info-rgb: 125 211 252;
+  --neutral: #8e8e98;  --neutral-rgb: 142 142 152;
 
   /* Download status → colour mapping */
   --status-downloading: var(--accent);
@@ -269,145 +263,136 @@
   --status-queued: var(--neutral);
   --status-scheduled: var(--info);
 
-  /* File-type tints (icon tiles in the table) */
-  --type-video: #8b7bff;
-  --type-audio: #ff7f8f;
-  --type-image: #2ed3a9;
-  --type-archive: #f2c14e;
-  --type-document: #46a8ff;
-  --type-program: #a3a7b5;
-  --type-other: #80859a;
+  /* File-type tints (quiet, desaturated instrument markers) */
+  --type-video: #d4d4d8;
+  --type-audio: #fda4af;
+  --type-image: #6ee7b7;
+  --type-archive: #fcd34d;
+  --type-document: #93c5fd;
+  --type-program: #a1a1aa;
+  --type-other: #84848e;
 
   /* ---- Elevation (solid surfaces) ------------------------------------- */
-  --shadow-1: 0 1px 2px rgb(0 0 0 / 0.35);
-  --shadow-2: 0 2px 4px rgb(0 0 0 / 0.30), 0 8px 20px -6px rgb(0 0 0 / 0.45);
-  --shadow-3: 0 4px 10px rgb(0 0 0 / 0.30), 0 18px 40px -10px rgb(0 0 0 / 0.60);
-  --shadow-4: 0 8px 20px rgb(0 0 0 / 0.35), 0 32px 80px -16px rgb(0 0 0 / 0.75);
-  --shadow-sheet: 0 0 0 1px rgb(255 255 255 / 0.05), 0 10px 30px -10px rgb(0 0 0 / 0.6);
-  --highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.06); /* solid-surface top edge */
+  --shadow-1: 0 1px 2px rgb(0 0 0 / 0.40);
+  --shadow-2: 0 2px 6px rgb(0 0 0 / 0.38), 0 8px 20px -6px rgb(0 0 0 / 0.50);
+  --shadow-3: 0 4px 12px rgb(0 0 0 / 0.38), 0 18px 40px -10px rgb(0 0 0 / 0.62);
+  --shadow-4: 0 8px 24px rgb(0 0 0 / 0.44), 0 32px 72px -16px rgb(0 0 0 / 0.78);
+  --shadow-sheet: 0 0 0 1px rgb(255 255 255 / 0.06), 0 12px 32px -12px rgb(0 0 0 / 0.65);
+  --highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.05); /* solid-surface top edge */
 
-  /* ---- Glass materials ---------------------------------------------------
-     A glass surface is composed of 5 layers (see .glass in base.css):
-       1. backdrop-filter: blur + saturate            (the refraction)
-       2. --glass-tint      translucent base colour    (legibility)
-       3. --glass-sheen     top-down light falloff     (volume)
-       4. --glass-rim       1px gradient border via mask (specular edge)
-       5. --glass-highlight inset top highlight + --glass-shadow (depth)  */
-  --glass-tint: rgb(22 23 31 / 0.56);
-  --glass-tint-strong: rgb(24 25 34 / 0.78);
-  --glass-tint-subtle: rgb(20 21 28 / 0.38);
-  --glass-sheen: linear-gradient(180deg, rgb(255 255 255 / 0.06) 0%, rgb(255 255 255 / 0.015) 38%, rgb(255 255 255 / 0) 100%);
+  /* ---- Glass materials (smoked neutral carbon) ------------------------ */
+  --glass-tint: rgb(16 16 20 / 0.78);
+  --glass-tint-strong: rgb(19 19 23 / 0.90);
+  --glass-tint-subtle: rgb(15 15 19 / 0.56);
+  --glass-sheen: linear-gradient(180deg, rgb(255 255 255 / 0.035) 0%, rgb(255 255 255 / 0.01) 38%, rgb(255 255 255 / 0) 100%);
   --glass-rim: linear-gradient(165deg,
-      rgb(255 255 255 / 0.30) 0%,
-      rgb(255 255 255 / 0.09) 22%,
-      rgb(255 255 255 / 0.03) 55%,
-      rgb(255 255 255 / 0.08) 85%,
-      rgb(255 255 255 / 0.14) 100%);
-  --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 0.07), inset 0 0 0 1px rgb(255 255 255 / 0.02);
-  --glass-shadow: 0 1px 1px rgb(0 0 0 / 0.25), 0 16px 48px -12px rgb(0 0 0 / 0.55);
-  --glass-caustic: radial-gradient(120% 60% at 15% -10%, rgb(255 255 255 / 0.08) 0%, transparent 55%);
-  --glass-fallback: rgb(23 24 32 / 0.97);      /* .no-blur replacement    */
-  --glass-fallback-strong: rgb(26 27 36 / 0.985);
+      rgb(255 255 255 / 0.16) 0%,
+      rgb(255 255 255 / 0.07) 25%,
+      rgb(255 255 255 / 0.03) 60%,
+      rgb(255 255 255 / 0.08) 100%);
+  --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 0.055), inset 0 0 0 1px rgb(255 255 255 / 0.02);
+  --glass-shadow: 0 1px 1px rgb(0 0 0 / 0.30), 0 16px 44px -12px rgb(0 0 0 / 0.60);
+  --glass-caustic: radial-gradient(120% 60% at 15% -10%, rgb(255 255 255 / 0.04) 0%, transparent 55%);
+  --glass-fallback: rgb(17 17 21 / 0.98);      /* .no-blur replacement    */
+  --glass-fallback-strong: rgb(20 20 24 / 0.99);
 }
 
 /* --------------------------------------------------------------------------
    3. LIGHT theme
-   "Porcelain": cool off-white sheets, frosted milk glass, ink typography.
+   "Alabaster": crisp neutral off-white surfaces, clean ink typography.
    -------------------------------------------------------------------------- */
 [data-theme="light"] {
   color-scheme: light;
 
-  --bg-canvas: #e6e8ee;
-  --ambient-1: rgb(var(--accent-rgb) / 0.22);
-  --ambient-2: rgb(47 203 230 / 0.16);
-  --ambient-3: rgb(255 127 143 / 0.10);
+  --bg-canvas: #ececef;
+  --ambient-1: rgb(255 255 255 / 0.45);
+  --ambient-2: rgb(9 9 11 / 0.02);
+  --ambient-3: transparent;
   --bg-ambient:
-    radial-gradient(60% 55% at 0% 0%, var(--ambient-1) 0%, transparent 70%),
-    radial-gradient(45% 50% at 0% 100%, var(--ambient-2) 0%, transparent 70%),
-    radial-gradient(40% 40% at 55% 110%, var(--ambient-3) 0%, transparent 70%);
+    radial-gradient(75% 45% at 50% 0%, var(--ambient-1) 0%, transparent 72%),
+    radial-gradient(50% 45% at 0% 100%, var(--ambient-2) 0%, transparent 72%);
 
-  --surface-sunken: #f0f1f5;
-  --surface-base: #fbfbfd;
+  --surface-sunken: #f2f2f4;
+  --surface-base: #fafafa;
   --surface-raised: #ffffff;
   --surface-overlay: #ffffff;
-  --surface-inverse: #16181e;
+  --surface-inverse: #18181b;
 
-  --state-hover: rgb(16 20 40 / 0.04);
-  --state-pressed: rgb(16 20 40 / 0.07);
-  --state-selected: rgb(var(--accent-rgb) / 0.10);
-  --state-selected-hover: rgb(var(--accent-rgb) / 0.14);
-  --state-selected-border: rgb(var(--accent-rgb) / 0.28);
+  --state-hover: rgb(9 9 11 / 0.04);
+  --state-pressed: rgb(9 9 11 / 0.07);
+  --state-selected: rgb(var(--accent-rgb) / 0.08);
+  --state-selected-hover: rgb(var(--accent-rgb) / 0.12);
+  --state-selected-border: rgb(var(--accent-rgb) / 0.22);
   --state-disabled-opacity: 0.45;
 
-  --text-primary: #111318;     /* 18.3:1 on surface-base */
-  --text-secondary: #4a4f5c;   /*  7.9:1 */
-  --text-tertiary: #5e6373;    /*  5.8:1 — 4.8:1 on glass */
-  --text-disabled: #a4a8b4;
-  --text-inverse: #f4f5f8;
+  --text-primary: #111114;     /* 18.2:1 on surface-base */
+  --text-secondary: #52525b;   /*  7.3:1 */
+  --text-tertiary: #686873;    /*  5.3:1 — AA on glass & raised */
+  --text-disabled: #a1a1aa;
+  --text-inverse: #fafafa;
   --text-link: var(--accent);
 
-  --border-subtle: rgb(16 20 40 / 0.06);
-  --border-default: rgb(16 20 40 / 0.10);
-  --border-strong: rgb(16 20 40 / 0.17);
+  --border-subtle: rgb(9 9 11 / 0.065);
+  --border-default: rgb(9 9 11 / 0.11);
+  --border-strong: rgb(9 9 11 / 0.18);
   --border-focus: var(--accent);
-  --divider: rgb(16 20 40 / 0.065);
+  --divider: rgb(9 9 11 / 0.065);
 
-  --control-bg: rgb(16 20 40 / 0.045);
-  --control-bg-hover: rgb(16 20 40 / 0.07);
-  --control-bg-pressed: rgb(16 20 40 / 0.10);
-  --control-border: rgb(16 20 40 / 0.08);
-  --input-bg: rgb(255 255 255 / 0.85);
-  --input-border: rgb(16 20 40 / 0.13);
-  --track-bg: rgb(16 20 40 / 0.075);
-  --switch-off: rgb(16 20 40 / 0.18);
-  --scrollbar-thumb: rgb(16 20 40 / 0.16);
-  --scrollbar-thumb-hover: rgb(16 20 40 / 0.28);
-  --scrim: rgb(20 24 36 / 0.28);
+  --control-bg: rgb(9 9 11 / 0.045);
+  --control-bg-hover: rgb(9 9 11 / 0.075);
+  --control-bg-pressed: rgb(9 9 11 / 0.105);
+  --control-border: rgb(9 9 11 / 0.09);
+  --input-bg: rgb(255 255 255 / 0.90);
+  --input-border: rgb(9 9 11 / 0.13);
+  --track-bg: rgb(9 9 11 / 0.08);
+  --switch-off: rgb(9 9 11 / 0.18);
+  --scrollbar-thumb: rgb(9 9 11 / 0.16);
+  --scrollbar-thumb-hover: rgb(9 9 11 / 0.28);
+  --scrim: rgb(9 9 11 / 0.30);
 
-  --success: #0a7d50;  --success-rgb: 10 125 80;
-  --warning: #9a5800;  --warning-rgb: 154 88 0;
-  --danger: #c42f35;   --danger-rgb: 196 47 53;
-  --info: #0a70a0;     --info-rgb: 10 112 160;
-  --neutral: #646979;  --neutral-rgb: 100 105 121;
+  --success: #047857;  --success-rgb: 4 120 87;
+  --warning: #a16207;  --warning-rgb: 161 98 7;
+  --danger: #dc2626;   --danger-rgb: 220 38 38;
+  --info: #0369a1;     --info-rgb: 3 105 161;
+  --neutral: #686873;  --neutral-rgb: 104 104 115;
 
-  --type-video: #6b5bf0;
-  --type-audio: #e04866;
-  --type-image: #0d9a78;
-  --type-archive: #b77700;
-  --type-document: #1f7fe0;
-  --type-program: #5b6070;
-  --type-other: #757a8a;
+  --type-video: #27272a;
+  --type-audio: #be123c;
+  --type-image: #047857;
+  --type-archive: #a16207;
+  --type-document: #1d4ed8;
+  --type-program: #52525b;
+  --type-other: #71717a;
 
-  --spectrum-1: #7a68f5;
-  --spectrum-2: #5277f5;
-  --spectrum-3: #2a8ff0;
-  --spectrum-4: #12acd0;
-  --spectrum-5: #10b48d;
-  --spectrum-6: #4cb43c;
-  --spectrum-7: #e0a21c;
-  --spectrum-8: #f05d72;
+  --spectrum-1: #27272a;
+  --spectrum-2: #52525b;
+  --spectrum-3: #2563eb;
+  --spectrum-4: #0284c7;
+  --spectrum-5: #0891b2;
+  --spectrum-6: #059669;
+  --spectrum-7: #71717a;
+  --spectrum-8: #3f3f46;
 
-  --shadow-1: 0 1px 2px rgb(16 20 40 / 0.08);
-  --shadow-2: 0 1px 2px rgb(16 20 40 / 0.06), 0 6px 16px -4px rgb(16 20 40 / 0.12);
-  --shadow-3: 0 2px 6px rgb(16 20 40 / 0.06), 0 16px 36px -8px rgb(16 20 40 / 0.18);
-  --shadow-4: 0 4px 12px rgb(16 20 40 / 0.08), 0 28px 70px -14px rgb(16 20 40 / 0.28);
-  --shadow-sheet: 0 0 0 1px rgb(16 20 40 / 0.07), 0 8px 24px -10px rgb(16 20 40 / 0.16);
+  --shadow-1: 0 1px 2px rgb(9 9 11 / 0.06);
+  --shadow-2: 0 1px 3px rgb(9 9 11 / 0.06), 0 6px 16px -4px rgb(9 9 11 / 0.10);
+  --shadow-3: 0 2px 6px rgb(9 9 11 / 0.06), 0 16px 36px -8px rgb(9 9 11 / 0.14);
+  --shadow-4: 0 4px 12px rgb(9 9 11 / 0.08), 0 28px 64px -14px rgb(9 9 11 / 0.22);
+  --shadow-sheet: 0 0 0 1px rgb(9 9 11 / 0.075), 0 8px 24px -10px rgb(9 9 11 / 0.12);
   --highlight-top: inset 0 1px 0 rgb(255 255 255 / 0.9);
 
-  --glass-tint: rgb(248 249 252 / 0.58);
-  --glass-tint-strong: rgb(250 250 253 / 0.80);
-  --glass-tint-subtle: rgb(248 249 252 / 0.40);
-  --glass-sheen: linear-gradient(180deg, rgb(255 255 255 / 0.55) 0%, rgb(255 255 255 / 0.18) 40%, rgb(255 255 255 / 0.05) 100%);
+  --glass-tint: rgb(250 250 251 / 0.78);
+  --glass-tint-strong: rgb(252 252 253 / 0.90);
+  --glass-tint-subtle: rgb(250 250 251 / 0.56);
+  --glass-sheen: linear-gradient(180deg, rgb(255 255 255 / 0.55) 0%, rgb(255 255 255 / 0.16) 40%, rgb(255 255 255 / 0.04) 100%);
   --glass-rim: linear-gradient(165deg,
-      rgb(255 255 255 / 0.95) 0%,
-      rgb(255 255 255 / 0.55) 25%,
-      rgb(255 255 255 / 0.25) 60%,
-      rgb(16 20 40 / 0.06) 100%);
-  --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 0.85), inset 0 0 0 1px rgb(16 20 40 / 0.035);
-  --glass-shadow: 0 1px 2px rgb(16 20 40 / 0.06), 0 14px 40px -12px rgb(16 20 40 / 0.20);
-  --glass-caustic: radial-gradient(120% 60% at 15% -10%, rgb(255 255 255 / 0.65) 0%, transparent 55%);
-  --glass-fallback: rgb(246 247 250 / 0.98);
-  --glass-fallback-strong: rgb(250 250 252 / 0.99);
+      rgb(255 255 255 / 0.92) 0%,
+      rgb(255 255 255 / 0.45) 30%,
+      rgb(9 9 11 / 0.06) 100%);
+  --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 0.85), inset 0 0 0 1px rgb(9 9 11 / 0.04);
+  --glass-shadow: 0 1px 2px rgb(9 9 11 / 0.06), 0 14px 36px -12px rgb(9 9 11 / 0.16);
+  --glass-caustic: radial-gradient(120% 60% at 15% -10%, rgb(255 255 255 / 0.45) 0%, transparent 55%);
+  --glass-fallback: rgb(247 247 249 / 0.98);
+  --glass-fallback-strong: rgb(252 252 253 / 0.99);
 }
 
 /* --------------------------------------------------------------------------
@@ -418,21 +403,21 @@
      --accent-solid    filled button / progress fill
      --accent-solid-hover
      --accent-contrast text on --accent-solid (≥ 4.5:1)
-     --accent-glow     soft halo for focus rings and active progress
+     --accent-glow     subtle ring for focus and active controls
    -------------------------------------------------------------------------- */
 
-/* Prism (signature violet-blue) — default */
+/* Carbon Monochrome ("prism" default id preserved for existing settings) */
 :root,
 [data-accent="prism"] {
-  --accent: #8e8cff; --accent-rgb: 124 120 255;
-  --accent-solid: #6461f2; --accent-solid-hover: #6f6cf8; --accent-contrast: #ffffff;
-  --accent-2: #5fb4ff; /* secondary stop for accent gradients */
+  --accent: #f4f4f5; --accent-rgb: 228 228 231;
+  --accent-solid: #f4f4f5; --accent-solid-hover: #ffffff; --accent-contrast: #09090b;
+  --accent-2: #a1a1aa;
 }
 [data-theme="light"][data-accent="prism"],
 [data-theme="light"]:not([data-accent]) {
-  --accent: #4f4be0; --accent-rgb: 86 83 234;
-  --accent-solid: #5653ea; --accent-solid-hover: #4a47dc; --accent-contrast: #ffffff;
-  --accent-2: #2f8ff0;
+  --accent: #18181b; --accent-rgb: 24 24 27;
+  --accent-solid: #18181b; --accent-solid-hover: #27272a; --accent-contrast: #fafafa;
+  --accent-2: #52525b;
 }
 
 /* Cyan */
@@ -499,11 +484,11 @@
 :root,
 [data-theme],
 [data-accent] {
-  --accent-soft: rgb(var(--accent-rgb) / 0.14);
-  --accent-softer: rgb(var(--accent-rgb) / 0.08);
-  --accent-border: rgb(var(--accent-rgb) / 0.35);
-  --accent-glow: 0 0 0 1px rgb(var(--accent-rgb) / 0.35), 0 0 16px -2px rgb(var(--accent-rgb) / 0.55);
-  --focus-ring: 0 0 0 2px var(--surface-base), 0 0 0 4px rgb(var(--accent-rgb) / 0.75);
-  --gradient-accent: linear-gradient(90deg, var(--accent-solid) 0%, var(--accent) 100%);
-  --progress-fill: linear-gradient(90deg, rgb(var(--accent-rgb) / 0.85) 0%, var(--accent) 100%);
+  --accent-soft: rgb(var(--accent-rgb) / 0.12);
+  --accent-softer: rgb(var(--accent-rgb) / 0.065);
+  --accent-border: rgb(var(--accent-rgb) / 0.28);
+  --accent-glow: 0 0 0 1px rgb(var(--accent-rgb) / 0.28);
+  --focus-ring: 0 0 0 2px var(--surface-base), 0 0 0 3.5px rgb(var(--accent-rgb) / 0.72);
+  --gradient-accent: var(--accent-solid);
+  --progress-fill: var(--accent-solid);
 }

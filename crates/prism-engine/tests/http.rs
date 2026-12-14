@@ -447,6 +447,80 @@ async fn server_connection_limit_is_detected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_connection_uses_one_unbounded_request() {
+    let srv = default_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = 12 * MIB;
+    let h = engine().start(
+        request(
+            &srv.url(&format!("/file/one.bin?size={size}&seed=71")),
+            dir.path(),
+            1,
+        ),
+        None,
+        vec![],
+    );
+    let done = wait(&h, 120).await.unwrap();
+    assert_eq!(sha256_file(&done.path), expected_sha256(71, size));
+    assert_eq!(srv.stats().total_requests(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_429_learns_limit_and_next_download_streams_in_one_request() {
+    let srv = server(ServerConfig {
+        max_connections: Some(1),
+        limit_mode: LimitMode::Status429,
+        ..Default::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let eng = engine();
+
+    let size1 = 8 * MIB;
+    let h1 = eng.start(
+        request(
+            &srv.url(&format!("/file/first.bin?size={size1}&seed=72&throttle=4M")),
+            dir.path(),
+            8,
+        ),
+        None,
+        vec![],
+    );
+    let events = collect_events(&h1);
+    let done1 = wait(&h1, 120).await.unwrap();
+    assert_eq!(sha256_file(&done1.path), expected_sha256(72, size1));
+    let limit = events.lock().unwrap().iter().find_map(|e| match e {
+        DownloadEvent::ServerLimitDetected { connections } => Some(*connections),
+        _ => None,
+    });
+    assert_eq!(limit, Some(1));
+    let learned = eng.host_limits();
+    assert_eq!(learned.len(), 1);
+    assert_eq!(learned[0].connections, 1, "{learned:?}");
+
+    let before = srv.stats().total_requests();
+    let size2 = 12 * MIB;
+    let h2 = eng.start(
+        request(
+            &srv.url(&format!("/file/second.bin?size={size2}&seed=73")),
+            dir.path(),
+            8,
+        ),
+        None,
+        vec![],
+    );
+    let done2 = wait(&h2, 120).await.unwrap();
+    assert_eq!(sha256_file(&done2.path), expected_sha256(73, size2));
+    let after = srv.stats().total_requests();
+    assert_eq!(
+        after - before,
+        1,
+        "expected 1 request, got {}",
+        after - before
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn random_connection_drops_are_survived() {
     let srv = default_server().await;
     let dir = tempfile::tempdir().unwrap();

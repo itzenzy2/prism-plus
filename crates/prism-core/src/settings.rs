@@ -284,10 +284,10 @@ impl Default for Downloads {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum HttpVersion {
-    /// One TCP connection per segment (fastest for bulk transfers).
-    #[default]
+    /// One TCP connection per segment.
     Http1,
-    /// Allow HTTP/2 when the server offers it.
+    /// Allow HTTP/2 when the server offers it (matches modern browsers and avoids HTTP/1.1 WAF blocks).
+    #[default]
     Auto,
     /// Experimental QUIC transport (requires a build with the `http3` feature).
     Http3,
@@ -331,7 +331,7 @@ impl Default for Connection {
             user_agent: String::new(),
             connect_timeout_secs: 15,
             read_timeout_secs: 30,
-            http_version: HttpVersion::Http1,
+            http_version: HttpVersion::Auto,
             max_connections_per_host: 0,
             torrent_trackers: Vec::new(),
         }
@@ -616,6 +616,9 @@ pub struct Video {
     pub file_template: String,
     /// Start the file names of playlist videos with their position ("01 - Title").
     pub number_playlist_videos: bool,
+    /// Rewrite remuxed MP4 files with `-movflags +faststart` (moves `moov` to the start for
+    /// progressive web streaming at the cost of a full second read+write pass; off by default).
+    pub mp4_faststart: bool,
 }
 
 impl Default for Video {
@@ -641,6 +644,7 @@ impl Default for Video {
             cookies_from_browser: String::new(),
             file_template: "%(title)s [%(id)s].%(ext)s".into(),
             number_playlist_videos: false,
+            mp4_faststart: false,
         }
     }
 }

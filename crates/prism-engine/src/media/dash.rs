@@ -143,17 +143,19 @@ fn representation_segments(
     // Every segment URL repeats the base URL and the template's expansion: the budget, not the
     // segment count, is what bounds the memory of a long BaseURL times many segments.
     let mut budget = UrlBudget::default();
-    let mut seg = |u: &str, range: Option<(u64, u64)>| -> Result<MediaSegment, EngineError> {
-        let url = base
-            .join(u)
-            .map_err(|e| dash_err(format!("bad segment URL {u:?}: {e}")))?;
-        budget.charge(&url)?;
-        Ok(MediaSegment {
-            url,
-            range,
-            key: None,
-        })
-    };
+    let mut seg =
+        |u: &str, range: Option<(u64, u64)>, is_init: bool| -> Result<MediaSegment, EngineError> {
+            let url = base
+                .join(u)
+                .map_err(|e| dash_err(format!("bad segment URL {u:?}: {e}")))?;
+            budget.charge(&url)?;
+            Ok(MediaSegment {
+                url,
+                range,
+                key: None,
+                is_init,
+            })
+        };
     let rid = rep.id.clone().unwrap_or_default();
     let bw = rep.bandwidth.unwrap_or(0);
     let mut out = Vec::new();
@@ -176,6 +178,7 @@ fn representation_segments(
             out.push(seg(
                 &fill_template(&init, &rid, start_number, 0, bw)?,
                 None,
+                true,
             )?);
         }
         if let Some(tl) = &t.SegmentTimeline {
@@ -201,7 +204,11 @@ fn representation_segments(
                     None => 0,
                 };
                 for _ in 0..=repeat {
-                    out.push(seg(&fill_template(&media, &rid, number, time, bw)?, None)?);
+                    out.push(seg(
+                        &fill_template(&media, &rid, number, time, bw)?,
+                        None,
+                        false,
+                    )?);
                     time += s.d;
                     number += 1;
                     if out.len() as u64 > MAX_SEGMENTS {
@@ -227,6 +234,7 @@ fn representation_segments(
                 out.push(seg(
                     &fill_template(&media, &rid, start_number + n, time, bw)?,
                     None,
+                    false,
                 )?);
             }
         } else {
@@ -245,7 +253,11 @@ fn representation_segments(
     {
         if let Some(init) = &list.Initialization {
             let url = init.sourceURL.as_deref().unwrap_or("");
-            out.push(seg(url, init.range.as_deref().and_then(parse_byte_range))?);
+            out.push(seg(
+                url,
+                init.range.as_deref().and_then(parse_byte_range),
+                true,
+            )?);
         }
         // A SegmentList spells out every segment, so the manifest's own size bounds it; the
         // cap keeps it in step with the template cases (GHSA-vp7c-pw62-pcrw).
@@ -256,6 +268,7 @@ fn representation_segments(
             out.push(seg(
                 su.media.as_deref().unwrap_or(""),
                 su.mediaRange.as_deref().and_then(parse_byte_range),
+                false,
             )?);
         }
         if out.is_empty() {
@@ -269,6 +282,7 @@ fn representation_segments(
         url: base,
         range: None,
         key: None,
+        is_init: false,
     }])
 }
 

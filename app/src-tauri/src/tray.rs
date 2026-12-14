@@ -192,7 +192,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<TrayIcon> {
     let tray = TrayIconBuilder::with_id(TRAY_ID)
         .icon(Image::from_bytes(icon_bytes(false))?)
         .icon_as_template(cfg!(target_os = "macos"))
-        .tooltip("Prism")
+        .tooltip("Prism Plus")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| {
