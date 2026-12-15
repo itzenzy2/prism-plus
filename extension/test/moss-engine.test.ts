@@ -40,6 +40,7 @@ import {
   parseMp4Tail,
   parseWebmDuration,
   readYouTubeQualities,
+  sameMediaPage,
   sameYouTubePage,
   youtubeNativeFormat,
   youtubeQualityLadder,
@@ -1142,5 +1143,72 @@ seg0.ts
         ext: 'mp4',
       }),
     ).toBe('vimeo.com - Demo Part 1 2 [1080p].mp4');
+  });
+
+  it('detects twitch-2k-vercel relayed 1440p60 manifests, preserves them across Twitch ?t= updates, and prefers 1440p60 over 1080p yt-dlp probes', () => {
+    const relayUrl =
+      'https://my-twitch-relay.vercel.app/api/relay?usher=https%3A%2F%2Fusher.ttvnw.net%2Fvod%2F2654321.m3u8%3Fnauthsig%3Dabc%26supported_codecs%3Dav1,h265,h264';
+    expect(looksLikeManifestUrl(relayUrl)).toBe(true);
+
+    expect(
+      sameMediaPage('https://www.twitch.tv/videos/2654321', 'https://www.twitch.tv/videos/2654321?t=00h05m12s'),
+    ).toBe(true);
+    expect(
+      sameMediaPage('https://www.twitch.tv/videos/2654321', 'https://www.twitch.tv/videos/9999999'),
+    ).toBe(false);
+
+    // Local yt-dlp probe returns 1080p60 max; twitch-2k-vercel relay sniffs 1440p60 (even with ?t= query diff)
+    const groups = groupDetections([
+      media({
+        id: 'twitch-ytdlp-1080',
+        url: 'https://www.twitch.tv/videos/2654321',
+        pageUrl: 'https://www.twitch.tv/videos/2654321',
+        host: 'twitch.tv',
+        title: 'VOD Stream',
+        thumbnail: 'https://static-cdn.jtvnw.net/thumb.jpg',
+        duration: 7200,
+        probedFormats: [
+          { id: '1080p60', label: '1080p60', kind: 'video', height: 1080, fps: 60 },
+          { id: '720p60', label: '720p60', kind: 'video', height: 720, fps: 60 },
+        ],
+      }),
+      media({
+        id: 'twitch-2k-hls',
+        kind: 'hls',
+        url: relayUrl,
+        pageUrl: 'https://www.twitch.tv/videos/2654321?t=00h01m00s',
+        host: 'twitch.tv',
+        title: 'HLS stream',
+        height: 1440,
+        hls: {
+          masterUrl: relayUrl,
+          variants: [
+            {
+              url: 'https://d1m7jfoe9zdc1j.cloudfront.net/vod/1440p60/index-dvr.m3u8',
+              width: 2560,
+              height: 1440,
+              fps: 60,
+              bandwidth: 9_200_000,
+              codecs: 'hvc1.1.6.L150.90,mp4a.40.2',
+            },
+            {
+              url: 'https://d1m7jfoe9zdc1j.cloudfront.net/vod/1080p60/index-dvr.m3u8',
+              width: 1920,
+              height: 1080,
+              fps: 60,
+              bandwidth: 6_200_000,
+              codecs: 'avc1.64002A,mp4a.40.2',
+            },
+          ],
+          audio: [],
+          subtitles: [],
+        },
+      }),
+    ]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.primary.id).toBe('twitch-2k-hls');
+    expect(groups[0]!.title).toBe('VOD Stream');
+    expect(groups[0]!.thumbnail).toBe('https://static-cdn.jtvnw.net/thumb.jpg');
+    expect(groups[0]!.options[0]!.height).toBe(1440);
   });
 });

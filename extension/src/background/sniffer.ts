@@ -50,6 +50,7 @@ import {
   parseMp4Tail,
   parseWebmDuration,
   readYouTubeQualities,
+  sameMediaPage,
   sameYouTubePage,
   youtubeThumbnail,
   youtubeTitle,
@@ -285,12 +286,15 @@ function noteRequestOrigin(origin: string | undefined, tabId: number): void {
  * (verified against the live tab's origin) keeps manifest detection working on
  * sites like Twitch whose player fetches inside a worker.
  */
-async function resolveRequestTabId(details: {
-  tabId: number;
-  url: string;
-  initiator?: string;
-  documentUrl?: string;
-}): Promise<number | null> {
+async function resolveRequestTabId(
+  details: {
+    tabId: number;
+    url: string;
+    initiator?: string;
+    documentUrl?: string;
+  },
+  opts?: { allowTabFallback?: boolean },
+): Promise<number | null> {
   if (!swMetaHydrated) await ensureSwMetaLoaded();
   if (details.tabId >= 0) {
     const reqOrigin = originOf(details.documentUrl ?? details.initiator) ?? originOf(details.url);
@@ -308,24 +312,66 @@ async function resolveRequestTabId(details: {
     }
     return details.tabId;
   }
-  const origin = originOf(details.initiator) ?? originOf(details.documentUrl) ?? originOf(details.url);
-  if (!origin) return null;
-  const mapped = originOwners.get(origin);
-  if (mapped && Date.now() - mapped.at <= ORIGIN_TTL_MS) {
-    // Fast in-memory check first (handles cross-origin iframes and avoids `tabs.get` on every segment).
-    const knownFrameOrigins = tabFrameOrigins.get(mapped.tabId);
-    if (knownFrameOrigins?.has(origin)) return mapped.tabId;
-    const cachedOrigin = originOf(tabMeta.get(mapped.tabId)?.url);
-    if (cachedOrigin === origin) return mapped.tabId;
-    const liveTab = await tabInfo(mapped.tabId);
-    const liveOrigin = originOf(liveTab?.url);
-    if (liveOrigin && liveOrigin === origin) return mapped.tabId;
+  const initiatorOrigin = originOf(details.initiator) ?? originOf(details.documentUrl);
+  const origin = initiatorOrigin ?? originOf(details.url);
+  if (origin) {
+    const mapped = originOwners.get(origin);
+    if (mapped && Date.now() - mapped.at <= ORIGIN_TTL_MS) {
+      // Fast in-memory check first (handles cross-origin iframes and avoids `tabs.get` on every segment).
+      const knownFrameOrigins = tabFrameOrigins.get(mapped.tabId);
+      if (knownFrameOrigins?.has(origin)) return mapped.tabId;
+      const cachedOrigin = originOf(tabMeta.get(mapped.tabId)?.url);
+      if (cachedOrigin === origin) return mapped.tabId;
+      const liveTab = await tabInfo(mapped.tabId);
+      const liveOrigin = originOf(liveTab?.url);
+      if (liveOrigin && liveOrigin === origin) return mapped.tabId;
+    }
+    // Fallback: check if any open tab has seen this cross-origin iframe origin directly.
+    for (const [candidateTabId, origins] of tabFrameOrigins) {
+      if (origins.has(origin)) return candidateTabId;
+    }
   }
-  // Fallback: check if any open tab has seen this cross-origin iframe origin directly.
-  for (const [candidateTabId, origins] of tabFrameOrigins) {
-    if (origins.has(origin)) return candidateTabId;
+
+  // Fallback for manifest responses from Blob/Web Workers (e.g. Twitch 2K relay workers) when
+  // `originOwners` hasn't observed a main-frame request yet (e.g. right after extension reload)
+  // or when Chromium reports an opaque/missing initiator on a Blob Worker.
+  if (opts?.allowTabFallback && api.tabs?.query) {
+    try {
+      const pickBest = (list: chrome.tabs.Tab[] | undefined): chrome.tabs.Tab | undefined =>
+        list?.find((t) => t.active && t.id !== undefined && t.id >= 0) ??
+        list?.find((t) => t.id !== undefined && t.id >= 0);
+
+      if (initiatorOrigin && /^https?:\/\//i.test(initiatorOrigin)) {
+        const byOrigin = pickBest(await api.tabs.query({ url: `${initiatorOrigin}/*` }));
+        if (byOrigin?.id !== undefined) {
+          noteRequestOrigin(initiatorOrigin, byOrigin.id);
+          return byOrigin.id;
+        }
+      }
+      if (/(?:usher\.ttvnw\.net|ttvnw\.net)/i.test(decodeURIComponentSafe(details.url))) {
+        const twitchTab = pickBest(await api.tabs.query({ url: ['https://*.twitch.tv/*', 'https://twitch.tv/*'] }));
+        if (twitchTab?.id !== undefined) {
+          noteRequestOrigin(originOf(twitchTab.url), twitchTab.id);
+          return twitchTab.id;
+        }
+      }
+      const activeTab = pickBest(await api.tabs.query({ active: true, lastFocusedWindow: true }));
+      if (activeTab?.id !== undefined && activeTab.url && /^https?:\/\//i.test(activeTab.url)) {
+        return activeTab.id;
+      }
+    } catch {
+      /* ignore tab query failures */
+    }
   }
   return null;
+}
+
+function decodeURIComponentSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
 
 // ---- Prism MediaItem[] store ----------------------------------------------------
@@ -1617,7 +1663,10 @@ export async function handlePageMeta(
   if (isExcluded([pageUrl], st.settings.excludedSites)) return;
 
   const navigated = Boolean(
-    isTopFrame && prev.url && pageOf(prev.url) !== pageOf(pageUrl) && !sameYouTubePage(prev.url, pageUrl),
+    isTopFrame &&
+      prev.url &&
+      pageOf(prev.url) !== pageOf(pageUrl) &&
+      !sameMediaPage(prev.url, pageUrl),
   );
   if (navigated) {
     clearTab(tabId, pageUrl);
@@ -1704,10 +1753,12 @@ async function onHeadersReceivedAsync(
 ): Promise<void> {
   if (d.statusCode < 200 || d.statusCode >= 300) return;
   if (!isHttpsUrl(d.url) || isIgnoredMediaUrl(d.url)) return;
-  const tabId = await resolveRequestTabId(d);
+  const contentType = header(d.responseHeaders, 'content-type');
+  const prelimCls = classifyUrl(d.url, contentType);
+  const allowTabFallback = Boolean(prelimCls.isManifest) || looksLikeManifestUrl(d.url);
+  const tabId = await resolveRequestTabId(d, { allowTabFallback });
   if (tabId === null) return;
 
-  const contentType = header(d.responseHeaders, 'content-type');
   const rawCt = (contentType?.split(';')[0] ?? '').trim().toLowerCase();
   const contentLengthStr = header(d.responseHeaders, 'content-length');
   const contentRange = header(d.responseHeaders, 'content-range');
@@ -1896,7 +1947,7 @@ export function initSniffer(): void {
       const page = pageOf(d.url);
       const before = pages.get(d.tabId);
       pages.set(d.tabId, page);
-      if (before !== undefined && before !== page && !sameYouTubePage(before, d.url)) {
+      if (before !== undefined && before !== page && !sameMediaPage(before, d.url)) {
         tabMeta.set(d.tabId, { url: d.url, title: '' });
         tabFrameOrigins.delete(d.tabId);
         clearTab(d.tabId, d.url);

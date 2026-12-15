@@ -376,6 +376,56 @@ function mossFallbackOptions(m: MediaItem, group: VideoOption['group'], match: D
 }
 
 /**
+ * When a browser extension (e.g. Twitch 2K Quality Unlocker) unlocks higher resolutions in the
+ * browser's HLS/DASH manifest than local `yt-dlp` `probeVideo` sees, merge those unlocked higher
+ * quality stream options right at the top of the floating video button menu.
+ */
+async function mergeHigherResSniffedOptions(
+  tabId: number | undefined,
+  pageUrl: string,
+  probedOptions: VideoOption[],
+): Promise<VideoOption[]> {
+  if (tabId === undefined || tabId < 0 || typeof getTabDetected !== 'function') return probedOptions;
+  const detected = await getTabDetected(tabId);
+  if (!detected.length) return probedOptions;
+  const probedMaxH = probedOptions.reduce((max, o) => {
+    const h = o.maxHeight ?? Number(/(\d{3,4})p/i.exec(o.label)?.[1] ?? 0);
+    return Math.max(max, Number.isFinite(h) ? h : 0);
+  }, 0);
+  const unlocked = detected
+    .filter(
+      (d) =>
+        (d.kind === 'hls' || d.kind === 'dash') &&
+        d.supported !== false &&
+        !d.drm &&
+        ((d.hls?.variants.length ?? 0) > 0 || (d.dash?.video.length ?? 0) > 0),
+    )
+    .map((d) => {
+      const maxH =
+        d.kind === 'hls'
+          ? Math.max(0, ...(d.hls?.variants.map((v) => v.height ?? 0) ?? []))
+          : Math.max(0, ...(d.dash?.video.map((v) => v.height ?? 0) ?? []));
+      return { d, maxH };
+    })
+    .filter((x) => x.maxH > probedMaxH)
+    .sort((a, b) => b.maxH - a.maxH)[0];
+  if (!unlocked) return probedOptions;
+  const syntheticItem: MediaItem = {
+    key: mediaKey(unlocked.d.url),
+    url: unlocked.d.url,
+    kind: unlocked.d.kind === 'dash' ? 'dash' : 'hls',
+    streamKind: unlocked.d.kind === 'dash' ? 'dash' : 'hls',
+    name: unlocked.d.title || 'Stream',
+    ts: unlocked.d.lastSeenAt,
+    frameUrl: pageUrl,
+    ...(unlocked.d.headers ? { headers: unlocked.d.headers } : {}),
+  };
+  const sniffedOpts = mossFallbackOptions(syntheticItem, 'video', unlocked.d) ?? [];
+  const higherOnly = sniffedOpts.filter((o) => o.group === 'video' && (o.maxHeight ?? 0) > probedMaxH);
+  return higherOnly.length ? [...higherOnly, ...probedOptions] : probedOptions;
+}
+
+/**
  * A sniffed HLS/DASH manifest is one request, but it can declare several qualities, of which the
  * player fetches one. The app reads the manifest and the menu lists them all; on failure we fall
  * back to Moss's parsed variants if available, else the single stream entry.
@@ -616,7 +666,8 @@ export async function videoOptions(
           duration: warmSite.duration,
         });
       }
-      return { source: 'probe', pageUrl, ...(warmSite.title ? { title: warmSite.title } : {}), options: warmSite.options };
+      const mergedOptions = await mergeHigherResSniffedOptions(tab?.id, pageUrl, warmSite.options);
+      return { source: 'probe', pageUrl, ...(warmSite.title ? { title: warmSite.title } : {}), options: mergedOptions };
     }
     try {
       const reply = await native.request(
@@ -648,7 +699,8 @@ export async function videoOptions(
             duration: reply.duration,
           });
         }
-        return { source: 'probe', pageUrl, ...(reply.title ? { title: reply.title } : {}), options };
+        const mergedOptions = await mergeHigherResSniffedOptions(tab?.id, pageUrl, options);
+        return { source: 'probe', pageUrl, ...(reply.title ? { title: reply.title } : {}), options: mergedOptions };
       }
       notice = t('videoNoFormats');
     } catch (e) {

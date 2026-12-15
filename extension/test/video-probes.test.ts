@@ -338,4 +338,60 @@ video/1080.m3u8
     );
     delete settings.filenameTemplate;
   });
+
+  it('merges browser-unlocked 1440p60 HLS variants ahead of 1080p probeVideo options on Twitch floating button', async () => {
+    settings.videoSites = ['youtube.com', 'twitch.tv'];
+    const relayUrl = 'https://my-relay.vercel.app/api/relay?usher=https%3A%2F%2Fusher.ttvnw.net%2Fvod%2F2654321.m3u8';
+    detected = [
+      {
+        id: 'twitch-2k',
+        tabId: 1,
+        url: relayUrl,
+        kind: 'hls',
+        origin: 'network',
+        pageUrl: 'https://www.twitch.tv/videos/2654321',
+        pageTitle: 'Twitch 2K VOD',
+        host: 'twitch.tv',
+        title: 'Twitch 2K VOD',
+        duration: 3600,
+        height: 1440,
+        hls: {
+          masterUrl: relayUrl,
+          variants: [
+            {
+              url: 'https://d1m7jfoe9zdc1j.cloudfront.net/vod/1440p60/index-dvr.m3u8',
+              rawIndex: 0,
+              width: 2560,
+              height: 1440,
+              fps: 60,
+              bandwidth: 9_000_000,
+            },
+            {
+              url: 'https://d1m7jfoe9zdc1j.cloudfront.net/vod/1080p60/index-dvr.m3u8',
+              rawIndex: 1,
+              width: 1920,
+              height: 1080,
+              fps: 60,
+              bandwidth: 6_000_000,
+            },
+          ],
+          audio: [],
+          subtitles: [],
+        },
+        supported: true,
+        discoveredAt: 1,
+        lastSeenAt: 1,
+      },
+    ];
+    const res = await ask('https://www.twitch.tv/videos/2654321');
+    expect(res.source).toBe('probe');
+    expect(res.options[0]).toMatchObject({
+      label: '1440p60',
+      maxHeight: 1440,
+      stream: expect.objectContaining({
+        url: 'https://d1m7jfoe9zdc1j.cloudfront.net/vod/1440p60/index-dvr.m3u8',
+      }),
+    });
+    expect(res.options.some((o) => o.formatId === 'v1080p')).toBe(true);
+  });
 });

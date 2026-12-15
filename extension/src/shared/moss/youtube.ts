@@ -163,6 +163,47 @@ export function sameYouTubePage(prev: string | undefined, next: string | undefin
   return prevId !== undefined && prevId === youtubeVideoId(next);
 }
 
+const IDENTITY_QUERY_KEYS = new Set([
+  'v',
+  'id',
+  'vid',
+  'video',
+  'videoid',
+  'watch',
+  'p',
+  'clip',
+  'channel',
+  'stream',
+  'media',
+  'episode',
+  'ep',
+  'item',
+  'post',
+]);
+
+/**
+ * Whether two URLs represent the same media page (so SPA `replaceState` timestamp/referrer
+ * query updates like Twitch `?t=00h01m` or `?referrer=raid` never wipe detected streams).
+ */
+export function sameMediaPage(prev: string | undefined, next: string | undefined): boolean {
+  if (!prev || !next) return false;
+  if (sameYouTubePage(prev, next)) return true;
+  try {
+    const a = new URL(prev);
+    const b = new URL(next);
+    if (a.origin !== b.origin) return false;
+    const pa = a.pathname.replace(/\/+$/, '') || '/';
+    const pb = b.pathname.replace(/\/+$/, '') || '/';
+    if (pa !== pb) return false;
+    for (const key of IDENTITY_QUERY_KEYS) {
+      if ((a.searchParams.get(key) ?? '') !== (b.searchParams.get(key) ?? '')) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Runs in the YouTube page (MAIN world). Returns the qualities the player can
  * actually serve plus the currently rendered quality.

@@ -128,10 +128,18 @@ function installHistoryHook(): void {
   const origPush = history.pushState;
   const origReplace = history.replaceState;
   let lastPath = location.href.split('#')[0]!;
-  const notifyIfChanged = () => {
+  let lastPathname = location.pathname;
+  const notifyIfChanged = (isReplace: boolean) => {
     const nextPath = location.href.split('#')[0]!;
+    const nextPathname = location.pathname;
+    if (isReplace && nextPathname === lastPathname) {
+      // Ignore in-place timestamp/referrer query tweaks (e.g. Twitch `?t=00h01m` or `?referrer=raid`).
+      lastPath = nextPath;
+      return;
+    }
     if (nextPath !== lastPath) {
       lastPath = nextPath;
+      lastPathname = nextPathname;
       jsonInspectBudget = 120;
       try {
         window.dispatchEvent(new CustomEvent('prism:spa-nav'));
@@ -147,12 +155,12 @@ function installHistoryHook(): void {
   try {
     history.pushState = function prismPushState(this: History, ...args: Parameters<History['pushState']>) {
       const ret = origPush.apply(this, args);
-      notifyIfChanged();
+      notifyIfChanged(false);
       return ret;
     };
     history.replaceState = function prismReplaceState(this: History, ...args: Parameters<History['replaceState']>) {
       const ret = origReplace.apply(this, args);
-      notifyIfChanged();
+      notifyIfChanged(true);
       return ret;
     };
   } catch {
@@ -190,7 +198,7 @@ function installFetchHook(): void {
                   response.ok &&
                   jsonInspectBudget > 0 &&
                   contentType &&
-                  /application\/json|application\/vnd\.|text\/plain/i.test(contentType) &&
+                  /application\/json|text\/plain/i.test(contentType) &&
                   !(Number(response.headers.get('content-length')) > 524_288) &&
                   !seen(`json:${resolved}`, 60_000)
                 ) {

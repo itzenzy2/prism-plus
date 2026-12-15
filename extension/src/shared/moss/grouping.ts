@@ -12,7 +12,7 @@ import type {
   MediaKind,
   MediaOption,
 } from './types';
-import { YOUTUBE_UNKNOWN_HEIGHT_CEILING, isYouTubeUrl, youtubeQualityLadder } from './youtube';
+import { YOUTUBE_UNKNOWN_HEIGHT_CEILING, isYouTubeUrl, sameMediaPage, youtubeQualityLadder } from './youtube';
 
 /* ---------------------------- Classification ---------------------------- */
 
@@ -130,21 +130,29 @@ export function isInterestingRequest(url: string, contentType?: string | null): 
   return Boolean(c.kind) || c.isSegment;
 }
 
-const MANIFEST_HINT_RE = /(?:^|[/.?&=_:-])(m3u8|mpd|hls|dash|master|playlist|manifest|chunklist|index\.txt)(?:$|[/.?&=_:-])/i;
+const MANIFEST_HINT_RE = /(?:^|[/.?&=_:%-])(m3u8|mpd|hls|dash|master|playlist|manifest|chunklist|index\.txt)(?:$|[/.?&=_:%-])/i;
+const PROXY_MANIFEST_PARAM_RE = /(?:^|[?&])(?:usher|manifest|playlist|m3u8|mpd)=/i;
 const NON_MANIFEST_EXT_RE = /\.(?:js|mjs|css|html?|json|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|otf|wasm|pdf|zip|rar|7z|gz|tar|exe|msi|dmg)(?:$|[?#])/i;
 
 /**
  * Heuristic for extensionless URLs that often serve HLS/DASH playlists as
  * `text/plain`, `application/octet-stream`, or `application/xml` (e.g.
- * `/api/hls/master?sig=...` or `/stream/playlist`). Caller must still verify
- * `#EXTM3U` or `<MPD` magic in the response body before creating a card.
+ * `/api/hls/master?sig=...`, `/stream/playlist`, or relay URLs like `/api/relay?usher=https%3A%2F%2F...m3u8`).
+ * Caller must still verify `#EXTM3U` or `<MPD` magic in the response body before creating a card.
  */
 export function looksLikeManifestUrl(url: string): boolean {
   if (!isHttpsUrl(url)) return false;
   if (NON_MANIFEST_EXT_RE.test(url)) return false;
   try {
     const u = new URL(url);
-    return MANIFEST_HINT_RE.test(`${u.pathname}${u.search}`);
+    if (PROXY_MANIFEST_PARAM_RE.test(u.search)) return true;
+    let decodedSearch = u.search;
+    try {
+      decodedSearch = decodeURIComponent(u.search);
+    } catch {
+      /* keep raw search */
+    }
+    return MANIFEST_HINT_RE.test(`${u.pathname}${decodedSearch}`);
   } catch {
     return false;
   }
@@ -951,35 +959,46 @@ export function groupDetections(detections: DetectedMedia[]): MediaGroup[] {
     return youtubeCards.sort((a, b) => b.primary.lastSeenAt - a.primary.lastSeenAt);
   }
 
-  // Deduplicate non-YouTube `probeVideo` cards against sniffed cards on the exact same pageUrl:
-  // - If a rich multi-variant HLS/DASH card already exists (e.g. Twitch 1440p60 VOD), copy
-  //   probed title/thumbnail/duration onto it and drop the duplicate probed card.
-  // - Otherwise keep the probed card and drop redundant single-track/skeletal sniffed duplicates.
+  // Deduplicate non-YouTube `probeVideo` cards against sniffed cards on the same media page:
+  // - NEVER drop a sniffed manifest/stream with higher unlocked resolution than `probeVideo`
+  //   (e.g. Twitch 1440p60 unlocked via a browser relay extension while local yt-dlp caps at 1080p60).
+  // - Prefer the highest-resolution multi-variant HLS/DASH card (copying probed title/thumb/duration onto it).
   const probedNonYt = groups.filter((g) => !g.primary.youtube && Boolean(g.primary.probedFormats?.length));
   if (probedNonYt.length > 0) {
     const dropIds = new Set<string>();
     for (const pg of probedNonYt) {
       const pKey = pageKey(pg.primary);
-      const siblings = groups.filter(
-        (g) =>
-          g.id !== pg.id &&
-          !g.primary.youtube &&
-          !g.primary.probedFormats?.length &&
-          !g.noisy &&
-          g.bucket !== 'subtitles' &&
-          pageKey(g.primary) === pKey,
-      );
+      const pgMaxH = maxGroupHeight(pg);
+      const siblings = groups
+        .filter(
+          (g) =>
+            g.id !== pg.id &&
+            !g.primary.youtube &&
+            !g.primary.probedFormats?.length &&
+            !g.noisy &&
+            g.bucket !== 'subtitles' &&
+            (pageKey(g.primary) === pKey || sameMediaPage(g.primary.pageUrl, pg.primary.pageUrl)),
+        )
+        .sort(
+          (a, b) =>
+            maxGroupHeight(b) - maxGroupHeight(a) ||
+            b.options.filter((o) => o.role === 'video').length - a.options.filter((o) => o.role === 'video').length,
+        );
       if (!siblings.length) continue;
-      const richManifest = siblings.find(
-        (g) => (g.bucket === 'hls' || g.bucket === 'dash') && g.options.filter((o) => o.role === 'video').length >= 2,
-      );
-      if (richManifest) {
-        if (!richManifest.thumbnail && pg.thumbnail) richManifest.thumbnail = pg.thumbnail;
-        if (!richManifest.duration && pg.duration) richManifest.duration = pg.duration;
-        if (isFilenameTitle(richManifest.primary) && pg.title) richManifest.title = pg.title;
+      const bestManifest = siblings.find((g) => {
+        if (g.bucket !== 'hls' && g.bucket !== 'dash') return false;
+        const h = maxGroupHeight(g);
+        const videoCount = g.options.filter((o) => o.role === 'video').length;
+        return h > pgMaxH || (videoCount >= 2 && h >= pgMaxH);
+      });
+      if (bestManifest) {
+        if (!bestManifest.thumbnail && pg.thumbnail) bestManifest.thumbnail = pg.thumbnail;
+        if (!bestManifest.duration && pg.duration) bestManifest.duration = pg.duration;
+        if (isFilenameTitle(bestManifest.primary) && pg.title) bestManifest.title = pg.title;
         dropIds.add(pg.id);
       } else {
         for (const s of siblings) {
+          if (maxGroupHeight(s) > pgMaxH) continue;
           if (s.bucket === 'hls' || s.bucket === 'dash' || s.bucket === 'direct') {
             if (!pg.thumbnail && s.thumbnail) pg.thumbnail = s.thumbnail;
             if (!pg.duration && s.duration) pg.duration = s.duration;

@@ -25,6 +25,8 @@ const SKIP_DNR_HEADERS = new Set([
   'cookie',
   'content-length',
   'connection',
+  'accept',
+  'accept-language',
   'accept-encoding',
   'range',
 ]);

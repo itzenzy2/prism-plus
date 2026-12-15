@@ -219,7 +219,7 @@ async function fetchWithScopedHeaders(
   throw new Error('too many redirects');
 }
 
-/** Fetch a manifest as text (capped at 8 MB, 20s timeout, max 3 concurrent, prefers HTTP cache). */
+/** Fetch a manifest as text (capped at 8 MB, 20s timeout, max 3 concurrent, prefers HTTP cache with clean fallback). */
 export async function fetchTextResource(
   url: string,
   options: { referer?: string; timeoutMs?: number; headers?: Record<string, string>; noCache?: boolean } = {},
@@ -228,18 +228,49 @@ export async function fetchTextResource(
     return { ok: false, status: 0, text: '', finalUrl: url, error: 'skipped account-locking site' };
   }
   const { referer, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
+  const acceptHeader = 'application/vnd.apple.mpegurl, application/dash+xml, application/x-mpegURL, */*';
   return textLimit(async () => {
     const timer = withTimeout(timeoutMs);
     try {
-      const { response, finalUrl } = await fetchWithScopedHeaders(url, {
-        referer,
-        headers: options.headers,
-        extraFetchHeaders: {
-          Accept: 'application/vnd.apple.mpegurl, application/dash+xml, application/x-mpegURL, */*',
-        },
-        cache: options.noCache ? 'no-store' : 'force-cache',
-        signal: timer.signal,
-      });
+      let response: Response | null = null;
+      let finalUrl = url;
+      let primaryError: string | undefined;
+      try {
+        const res = await fetchWithScopedHeaders(url, {
+          referer,
+          headers: options.headers,
+          extraFetchHeaders: { Accept: acceptHeader },
+          cache: options.noCache ? 'no-store' : 'force-cache',
+          signal: timer.signal,
+        });
+        response = res.response;
+        finalUrl = res.finalUrl;
+      } catch (error) {
+        primaryError = errorMessage(error);
+      }
+
+      // Fallback retry without force-cache / credentials / DNR Origin for CORS-wildcard relays
+      // (e.g. personal Vercel relays returning `Access-Control-Allow-Origin: *` + `Cache-Control: no-store`).
+      if (!response || !response.ok) {
+        try {
+          const retry = await fetch(url, {
+            credentials: 'omit',
+            cache: 'no-store',
+            redirect: 'follow',
+            signal: timer.signal,
+            headers: { Accept: acceptHeader },
+          });
+          if (retry.ok || !response) {
+            response = retry;
+            finalUrl = retry.url || url;
+          }
+        } catch (retryErr) {
+          if (!response) {
+            return { ok: false, status: 0, text: '', finalUrl: url, error: primaryError ?? errorMessage(retryErr) };
+          }
+        }
+      }
+
       const contentType = response.headers.get('content-type') ?? undefined;
       const text = new TextDecoder().decode(await readCapped(response, MAX_TEXT_BYTES));
       return { ok: response.ok, status: response.status, text, contentType, finalUrl };
