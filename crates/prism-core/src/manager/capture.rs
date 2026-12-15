@@ -51,6 +51,12 @@ pub struct NewItem {
     pub grabber_project: Option<String>,
     /// The HLS/DASH quality picked from the page menu's list (`None`: the best one).
     pub variant: Option<prism_engine::VariantSelection>,
+    /// Optional separate audio URL for paired direct video+audio streams (`MediaKind::Paired`).
+    pub audio_url: Option<String>,
+    /// True when recording a live HLS/DASH stream (routed to `ffmpeg` live recorder).
+    pub live_stream: bool,
+    /// True when extracting audio from a direct/muxed stream via `ffmpeg`.
+    pub extract_audio: bool,
 }
 
 pub(crate) struct PendingCapture {
@@ -335,9 +341,20 @@ impl Core {
         };
         let mut request = n.request.clone().or_else(|| {
             let mut req = jobs::request_json(&n, settings);
-            // Read back by `jobs::spawn_engine` for HLS/DASH items.
-            if let (Some(v), Some(obj)) = (n.variant, req.as_object_mut()) {
-                obj.insert("variant".into(), serde_json::json!(v));
+            // Read back by `jobs::spawn_engine` for HLS/DASH/Paired/Live items.
+            if let Some(obj) = req.as_object_mut() {
+                if let Some(v) = n.variant {
+                    obj.insert("variant".into(), serde_json::json!(v));
+                }
+                if let Some(audio_url) = n.audio_url.as_ref().filter(|u| !u.trim().is_empty()) {
+                    obj.insert("audioUrl".into(), serde_json::json!(audio_url));
+                }
+                if n.live_stream {
+                    obj.insert("liveStream".into(), serde_json::json!(true));
+                }
+                if n.extract_audio {
+                    obj.insert("extractAudio".into(), serde_json::json!(true));
+                }
             }
             Some(req)
         });
@@ -921,7 +938,8 @@ impl Core {
             Some(b) => prism_video::RequestContext {
                 cookies: b.cookies,
                 user_agent: b.user_agent,
-                referer: Some(page_url.to_string()),
+                referer: b.referer.or_else(|| Some(page_url.to_string())),
+                headers: b.headers,
                 ..Default::default()
             },
             None => Default::default(),
@@ -1689,15 +1707,26 @@ impl Core {
                 // probe (the native YouTube resolver needs the session; yt-dlp gets better
                 // cookie coverage on the very first click). Not to sites that lock accounts:
                 // this probe runs before any click.
+                let locks = on_sites(&page_url, ACCOUNT_LOCK_SITES);
+                let headers: Vec<(String, String)> = header_list(msg.get("headers"))
+                    .into_iter()
+                    .filter(|(k, _)| {
+                        !k.eq_ignore_ascii_case("referer")
+                            && !k.eq_ignore_ascii_case("user-agent")
+                            && !k.eq_ignore_ascii_case("cookie")
+                            && !(locks && k.eq_ignore_ascii_case("authorization"))
+                    })
+                    .collect();
                 let ctx = prism_video::RequestContext {
-                    cookies: s("cookies").filter(|_| !on_sites(&page_url, ACCOUNT_LOCK_SITES)),
+                    cookies: s("cookies").filter(|_| !locks),
                     user_agent: s("userAgent"),
-                    referer: Some(page_url.clone()),
+                    referer: s("referrer").or_else(|| Some(page_url.clone())),
+                    headers,
                     ..Default::default()
                 };
                 // `probe_video` keeps the result for the "video" request (the chosen format).
                 match self.probe_video(&page_url, ctx).await {
-                    Ok(probe) => video_formats_reply(&probe),
+                    Ok(probe) => video_formats_reply(&probe, &self.settings()),
                     Err(e) => {
                         let raw = format!("{e:#}");
                         tracing::info!("probeVideo {page_url}: {raw}");
@@ -1724,6 +1753,7 @@ impl Core {
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
                     .map(|(_, v)| v.clone())
+                    .or_else(|| s("referrer"))
                     .or_else(|| s("pageUrl"));
                 // Like `probeVideo`: an excluded site is left alone, and a site that locks
                 // accounts gets no cookies from a probe made before any click (GHSA-45cq).
@@ -1734,38 +1764,88 @@ impl Core {
                         "Prism is set to leave this site alone".into(),
                     );
                 }
+                let cache_key = format!("{}|{}", kind as u8, parsed.as_str());
+                {
+                    let mut st = self.0.state.lock();
+                    st.stream_probes
+                        .retain(|_, (at, _)| at.elapsed() < std::time::Duration::from_secs(30));
+                    if let Some((_, cached)) = st.stream_probes.get(&cache_key) {
+                        return cached.clone();
+                    }
+                }
                 let locks = [Some(url.as_str()), page.as_deref(), referer.as_deref()]
                     .into_iter()
                     .flatten()
                     .any(|u| on_sites(u, ACCOUNT_LOCK_SITES));
-                let proxy = jobs::proxy_for(&self.settings(), &parsed);
+                let cookies_allowed = !locks
+                    && page
+                        .as_deref()
+                        .and_then(|p| prism_engine::Url::parse(p).ok())
+                        .is_none_or(|pu| prism_engine::site::cookies_may_go(&pu, &parsed));
+                let settings = self.settings();
+                let proxy = jobs::proxy_for(&settings, &parsed);
+                let http = match jobs::http_preference(&settings) {
+                    prism_engine::HttpPreference::Http1Only => prism_engine::HttpPreference::Auto,
+                    other => other,
+                };
+                let user_agent = s("userAgent").or_else(|| {
+                    headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                        .map(|(_, v)| v.clone())
+                });
                 let probe = prism_engine::VariantProbeRequest {
                     url: parsed,
                     kind,
                     headers: headers
                         .into_iter()
-                        .filter(|(k, _)| !k.eq_ignore_ascii_case("referer"))
+                        .filter(|(k, _)| {
+                            !k.eq_ignore_ascii_case("referer")
+                                && !k.eq_ignore_ascii_case("user-agent")
+                        })
                         .filter(|(k, _)| {
                             !(locks
                                 && (k.eq_ignore_ascii_case("cookie")
                                     || k.eq_ignore_ascii_case("authorization")))
                         })
                         .collect(),
-                    cookies: s("cookies").filter(|_| !locks),
+                    cookies: s("cookies").filter(|_| cookies_allowed),
                     referer,
-                    user_agent: s("userAgent"),
+                    user_agent,
                     proxy: Some(proxy),
+                    http,
                 };
-                let cfg = jobs::engine_config(&self.settings());
-                match prism_engine::list_variants(&cfg, &probe).await {
-                    Ok(variants) => serde_json::json!({"ok": true, "variants": variants}),
-                    Err(e) => fail("app_error", e.to_string()),
+                let cfg = jobs::engine_config(&settings);
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    prism_engine::list_variants(&cfg, &probe),
+                )
+                .await
+                {
+                    Ok(Ok(variants)) => {
+                        let reply = serde_json::json!({"ok": true, "variants": variants});
+                        let mut st = self.0.state.lock();
+                        if st.stream_probes.len() > 64 {
+                            st.stream_probes.clear();
+                        }
+                        st.stream_probes
+                            .insert(cache_key, (std::time::Instant::now(), reply.clone()));
+                        reply
+                    }
+                    Ok(Err(e)) => fail("app_error", e.to_string()),
+                    Err(_) => fail("app_error", "stream probe timed out".into()),
                 }
             }
             "video" => {
                 let Some(page_url) = s("pageUrl") else {
                     return fail("bad_request", "missing pageUrl".into());
                 };
+                if self.excluded_site(&[Some(&page_url)]) {
+                    return fail(
+                        "excluded_site",
+                        "Prism is set to leave this site alone".into(),
+                    );
+                }
                 let max_height = msg
                     .get("maxHeight")
                     .and_then(|v| v.as_u64())
@@ -1778,6 +1858,17 @@ impl Core {
                     .get("audioOnly")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let is_live = msg
+                    .get("isLive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let top_headers = header_list(msg.get("headers"));
+                let top_referer = s("referrer").or_else(|| {
+                    top_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                        .map(|(_, v)| v.clone())
+                });
                 let subtitle_url = msg
                     .get("subtitleUrl")
                     .and_then(|v| v.as_str())
@@ -1861,8 +1952,13 @@ impl Core {
                         let mut st = self.0.state.lock();
                         st.video_probes
                             .retain(|_, (t, _)| t.elapsed() < jobs::PROBE_KEEP);
+                        let has_auth = s("cookies").is_some();
+                        let auth_key = jobs::scoped_probe_key(&page_url, has_auth);
+                        let anon_key = jobs::scoped_probe_key(&page_url, false);
                         st.video_probes
-                            .get(&canonical)
+                            .get(&auth_key)
+                            .or_else(|| st.video_probes.get(&anon_key))
+                            .or_else(|| st.video_probes.get(&canonical))
                             .or_else(|| st.video_probes.get(&page_url))
                             .map(|(_, p)| p.clone())
                     }
@@ -1885,14 +1981,30 @@ impl Core {
                         .unwrap_or(hint);
                     let has_cached = cached.is_some();
                     let info = cached.unwrap_or_default();
-                    let title = s("title")
+                    let title = s("filename")
+                        .and_then(|f| name_stem(&f))
+                        .or_else(|| s("title"))
                         .or_else(|| info.get("title").and_then(|v| v.as_str()).map(String::from));
                     let thumbnail = info
                         .get("thumbnail")
                         .and_then(|v| v.as_str())
                         .map(String::from);
                     let duration = info.get("duration").and_then(|v| v.as_f64());
-                    let context = serde_json::json!({"cookies": s("cookies"), "userAgent": s("userAgent"), "referer": page_url});
+                    let forwarded_headers: Vec<(String, String)> = top_headers
+                        .iter()
+                        .filter(|(k, _)| {
+                            !k.eq_ignore_ascii_case("referer")
+                                && !k.eq_ignore_ascii_case("user-agent")
+                                && !k.eq_ignore_ascii_case("cookie")
+                        })
+                        .cloned()
+                        .collect();
+                    let context = serde_json::json!({
+                        "cookies": s("cookies"),
+                        "userAgent": s("userAgent"),
+                        "referer": top_referer.clone().unwrap_or_else(|| page_url.clone()),
+                        "headers": forwarded_headers,
+                    });
                     // With the confirmation on: the Download video window with this quality
                     // picked — "Only a part", the folder and the other options are there, and
                     // the qualities show at once (the menu's probe is kept). It brings the tab's
@@ -1916,6 +2028,8 @@ impl Core {
                             Some(BrowserSession {
                                 cookies: s("cookies"),
                                 user_agent: s("userAgent"),
+                                referer: top_referer,
+                                headers: forwarded_headers,
                             }),
                         );
                         return serde_json::json!({"ok": true, "accepted": true, "downloadId": v.id});
@@ -1944,7 +2058,8 @@ impl Core {
                         Err(e) => fail("app_error", e.to_string()),
                     };
                 }
-                // One sniffed stream (HLS/DASH/direct) chosen in the page menu or popup.
+                // One sniffed stream (HLS/DASH/direct, or paired video + audio streams) chosen in
+                // the page menu or popup.
                 if let Some(stream) = streams.first() {
                     let url = stream
                         .get("url")
@@ -1956,43 +2071,108 @@ impl Core {
                         .and_then(|v| v.as_str())
                         .unwrap_or("direct")
                         .to_string();
-                    let headers = header_list(stream.get("headers"));
-                    let referer = headers
+                    let audio_url = stream
+                        .get("audioUrl")
+                        .and_then(|v| v.as_str())
+                        .filter(|u| !u.trim().is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            streams.get(1).and_then(|s2| {
+                                let role = s2.get("role").and_then(|v| v.as_str());
+                                let mime = s2.get("mime").and_then(|v| v.as_str()).unwrap_or("");
+                                if role == Some("audio") || mime.starts_with("audio/") {
+                                    s2.get("url")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|u| !u.trim().is_empty())
+                                        .map(str::to_string)
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                    // Merge top-level headers with stream-specific headers (stream wins on conflict).
+                    let mut merged_headers = top_headers.clone();
+                    for (k, v) in header_list(stream.get("headers")) {
+                        merged_headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case(&k));
+                        merged_headers.push((k, v));
+                    }
+                    let referer = merged_headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
                         .map(|(_, v)| v.clone())
+                        .or_else(|| top_referer.clone())
                         .or(Some(page_url.clone()));
+                    let cookies = s("cookies").or_else(|| {
+                        merged_headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                            .map(|(_, v)| v.clone())
+                    });
+                    let user_agent = s("userAgent").or_else(|| {
+                        merged_headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+                            .map(|(_, v)| v.clone())
+                    });
                     let variant_index = stream
                         .get("variantIndex")
                         .and_then(|v| v.as_u64())
                         .map(|v| v as usize);
+                    let stream_is_live = is_live
+                        || stream
+                            .get("isLive")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                     let settings = self.settings();
-                    // Named after the page: a manifest's video as mp4, a direct file with its own
-                    // type, unless the server names that file itself (#59).
-                    let direct = kind == "direct";
+                    let paired = audio_url.is_some();
+                    // Named after the page: a manifest/paired video as mp4 (or m4a for audio-only),
+                    // a direct file with its own type unless the server names it itself (#59).
+                    let direct = kind == "direct" && !paired && !audio_only;
+                    let extract_audio = kind == "direct" && audio_only && !paired;
                     let mime = stream.get("mime").and_then(|v| v.as_str());
-                    let titled = s("title").and_then(|t| {
-                        if direct {
-                            direct_stream_name(&t, &url, mime)
-                        } else {
-                            Some(format!("{}.mp4", super::sanitize_name(&t)))
-                        }
+                    let explicit_name = s("filename").map(|f| super::sanitize_name(&f));
+                    let titled = explicit_name.or_else(|| {
+                        s("title").and_then(|t| {
+                            if extract_audio || (audio_only && !direct) {
+                                name_stem(&t).map(|stem| format!("{stem}.m4a"))
+                            } else if direct {
+                                direct_stream_name(&t, &url, mime)
+                            } else {
+                                name_stem(&t).map(|stem| format!("{stem}.mp4"))
+                            }
+                        })
                     });
-                    let mut n = NewItem {
-                        url,
-                        kind: Some(match kind.as_str() {
+                    let variant = if let Some(idx) = variant_index {
+                        Some(prism_engine::VariantSelection::Index(idx))
+                    } else if audio_only && !direct {
+                        Some(prism_engine::VariantSelection::AudioOnly)
+                    } else {
+                        max_height.map(prism_engine::VariantSelection::MaxHeight)
+                    };
+                    let item_kind = if paired {
+                        ItemKind::Hls
+                    } else {
+                        match kind.as_str() {
                             "hls" => ItemKind::Hls,
                             "dash" => ItemKind::Dash,
                             _ => ItemKind::Http,
-                        }),
+                        }
+                    };
+                    let mut n = NewItem {
+                        url,
+                        kind: Some(item_kind),
                         file_name: titled.clone().filter(|_| !direct),
                         referer,
-                        headers: headers
+                        headers: merged_headers
                             .into_iter()
-                            .filter(|(k, _)| !k.eq_ignore_ascii_case("referer"))
+                            .filter(|(k, _)| {
+                                !k.eq_ignore_ascii_case("referer")
+                                    && !k.eq_ignore_ascii_case("cookie")
+                                    && !k.eq_ignore_ascii_case("user-agent")
+                            })
                             .collect(),
-                        cookies: s("cookies"),
-                        user_agent: s("userAgent"),
+                        cookies,
+                        user_agent,
                         size: stream.get("size").and_then(|v| v.as_u64()),
                         media: Some(MediaInfo {
                             title: s("title"),
@@ -2004,10 +2184,10 @@ impl Core {
                             ..Default::default()
                         }),
                         conflict: Some(ConflictAction::Rename),
-                        // A quality from the probeStream list instead of the best one. The
-                        // request is built when the item is added, after the dialog's name,
-                        // folder and overwrite choice.
-                        variant: variant_index.map(prism_engine::VariantSelection::Index),
+                        variant,
+                        audio_url,
+                        live_stream: stream_is_live,
+                        extract_audio,
                         ..Default::default()
                     };
                     // Same "Download File" dialog / `showCaptureDialog` setting as the formatId
@@ -2047,6 +2227,15 @@ impl Core {
                     Some(BrowserSession {
                         cookies: s("cookies"),
                         user_agent: s("userAgent"),
+                        referer: top_referer,
+                        headers: top_headers
+                            .into_iter()
+                            .filter(|(k, _)| {
+                                !k.eq_ignore_ascii_case("referer")
+                                    && !k.eq_ignore_ascii_case("user-agent")
+                                    && !k.eq_ignore_ascii_case("cookie")
+                            })
+                            .collect(),
                     }),
                 );
                 serde_json::json!({"ok": true, "accepted": true})
@@ -2092,20 +2281,23 @@ const VIDEO_SITES: &[&str] = &[
     "linkedin.com",
 ];
 
-/// Pages of sites whose yt-dlp extractor only reads single posts (LinkedIn, Instagram): a
-/// feed, profile or Explore page has nothing to read, and yt-dlp's answer (an "Unsupported URL"
-/// or a redirect to the sign-in page) only confuses. `None` = probe it.
+/// Pages of video sites that are homepages, feeds, search results, or profile listings rather
+/// than a single playable video: avoids spawning slow 300 s `yt-dlp` probes on listing tabs.
+/// `None` = probe it.
 pub(crate) fn not_a_single_video(url: &str) -> Option<&'static str> {
     let u = url::Url::parse(url).ok()?;
     let host = u
         .host_str()?
+        .to_ascii_lowercase();
+    let host = host
         .trim_start_matches("www.")
         .trim_start_matches("m.");
     let path = u.path();
     let site = |s: &str| host == s || host.ends_with(&format!(".{s}"));
-    // LinkedIn's listings (feed, company pages, profiles, search...). Other pages are read as
-    // before: posts, learning, events, but also embeds and articles the generic reader may get.
-    let first = path.trim_start_matches('/').split('/').next().unwrap_or("");
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let first = segs.first().copied().unwrap_or("");
+    let second = segs.get(1).copied().unwrap_or("");
+
     if site("linkedin.com")
         && !path.starts_with("/feed/update/")
         && matches!(
@@ -2124,20 +2316,73 @@ pub(crate) fn not_a_single_video(url: &str) -> Option<&'static str> {
                 | "my-items"
         )
     {
-        // Also what a post without its own id gets (LinkedIn's newer pages name a post only in
-        // its text block, so a post without text has none).
         return Some(
             "Prism can't tell which LinkedIn post this video belongs to here. Open the post itself (··· › Copy link to post) and try there.",
         );
     }
-    if site("instagram.com")
-        && !path
-            .split('/')
-            .any(|seg| matches!(seg, "p" | "reel" | "reels" | "tv" | "stories"))
+    if site("instagram.com") {
+        let is_single = matches!(first, "p" | "reel" | "tv") && !second.is_empty()
+            || (first == "reels" && !second.is_empty() && second != "audio")
+            || (first == "stories" && segs.len() >= 3)
+            || (segs.len() >= 3 && matches!(second, "p" | "reel" | "tv"));
+        if !is_single {
+            return Some(
+                "This Instagram page lists posts. Point at the video inside a post, or open the post.",
+            );
+        }
+    }
+    if site("youtube.com") || site("youtube-nocookie.com") {
+        let is_video = (first == "watch" && u.query_pairs().any(|(k, v)| k == "v" && !v.is_empty()))
+            || (matches!(first, "shorts" | "live" | "embed" | "v") && !second.is_empty())
+            || (first == "clip" && !second.is_empty());
+        if !is_video {
+            return Some("This YouTube page is not a single video.");
+        }
+    }
+    if site("reddit.com") {
+        let has_post = segs.iter().any(|s| matches!(*s, "comments" | "video" | "s"));
+        if !has_post {
+            return Some("Open a Reddit post to probe its video.");
+        }
+    }
+    if site("x.com") || site("twitter.com") {
+        let has_post = segs.iter().any(|s| matches!(*s, "status" | "statuses" | "broadcasts"));
+        if !has_post {
+            return Some("Open a single post on X to probe its video.");
+        }
+    }
+    if site("tiktok.com") {
+        let has_video = segs.iter().any(|s| matches!(*s, "video" | "photo" | "live" | "t"));
+        if !has_video {
+            return Some("Open a single TikTok video to probe it.");
+        }
+    }
+    if site("twitch.tv")
+        && matches!(
+            first,
+            "" | "directory" | "downloads" | "settings" | "search" | "subscriptions" | "inventory" | "wallet" | "turbo"
+        )
     {
-        return Some(
-            "This Instagram page lists posts. Point at the video inside a post, or open the post.",
-        );
+        return Some("Open a Twitch channel, clip, or VOD to probe it.");
+    }
+    if site("facebook.com")
+        && matches!(
+            first,
+            "" | "home.php" | "friends" | "marketplace" | "notifications" | "messages" | "bookmarks" | "search"
+        )
+    {
+        return Some("Open a Facebook video post to probe it.");
+    }
+    if site("bilibili.com") {
+        let has_video = segs.iter().any(|s| matches!(*s, "video" | "bangumi" | "play"));
+        if !has_video {
+            return Some("Open a Bilibili video page to probe it.");
+        }
+    }
+    if (site("vimeo.com") || site("dailymotion.com") || site("rumble.com") || site("odysee.com"))
+        && matches!(first, "" | "home" | "explore" | "search" | "browse" | "subscriptions" | "categories")
+    {
+        return Some("Open a single video page to probe it.");
     }
     None
 }
@@ -2319,18 +2564,42 @@ pub(crate) fn is_video_page(url: &str) -> bool {
 }
 
 /// Map a `prism_video::Probe` to the `probeVideo` reply the extension renders.
-fn video_formats_reply(probe: &serde_json::Value) -> serde_json::Value {
+fn video_formats_reply(probe: &serde_json::Value, settings: &Settings) -> serde_json::Value {
+    if probe.get("entries").and_then(|v| v.as_array()).is_some()
+        && probe.get("choices").is_none()
+    {
+        return serde_json::json!({
+            "ok": true,
+            "isPlaylist": true,
+            "title": probe.get("title"),
+            "thumbnail": probe.get("thumbnail"),
+            "formats": [],
+        });
+    }
+    let default_ext = match settings.video.container.as_str() {
+        "mkv" => "mkv",
+        "webm" => "webm",
+        _ => "mp4",
+    };
     let formats: Vec<serde_json::Value> = probe
         .get("choices")
         .and_then(|c| c.as_array())
         .map(|choices| {
-            // Same simple model as the app dialog: MP4 qualities (one per height/fps/HDR) and MP3.
-            let mut seen = std::collections::HashSet::new();
+            // One choice per video (height/fps/HDR) plus clean audio formats (MP3, M4A, Opus).
+            let mut seen_video = std::collections::HashSet::new();
+            let mut seen_audio = std::collections::HashSet::new();
             choices
                 .iter()
                 .filter(|c| match c.get("kind").and_then(|v| v.as_str()) {
-                    Some("audio") => c.get("audioFormat").and_then(|v| v.as_str()) == Some("mp3"),
-                    _ => seen.insert((
+                    Some("audio") => {
+                        let fmt = c
+                            .get("audioFormat")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("m4a")
+                            .to_ascii_lowercase();
+                        matches!(fmt.as_str(), "mp3" | "m4a" | "opus") && seen_audio.insert(fmt)
+                    }
+                    _ => seen_video.insert((
                         c.get("height").and_then(|v| v.as_u64()),
                         c.get("fps").and_then(|v| v.as_f64()).map(|f| f.round() as u64),
                         c.get("hdr").and_then(|v| v.as_bool()),
@@ -2339,10 +2608,30 @@ fn video_formats_reply(probe: &serde_json::Value) -> serde_json::Value {
                 .map(|c| {
                     let kind = c.get("kind").and_then(|v| v.as_str()).unwrap_or("video");
                     let (label, ext) = if kind == "audio" {
-                        (serde_json::json!("MP3 · audio only"), serde_json::json!("mp3"))
+                        let afmt = c
+                            .get("audioFormat")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("mp3")
+                            .to_ascii_lowercase();
+                        (
+                            serde_json::json!(format!("{} · audio only", afmt.to_uppercase())),
+                            serde_json::json!(afmt),
+                        )
                     } else {
-                        let quality = c.get("label").and_then(|v| v.as_str()).and_then(|l| l.split(" · ").next()).unwrap_or("Video");
-                        (serde_json::json!(format!("{quality} · MP4")), serde_json::json!("mp4"))
+                        let quality = c
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .and_then(|l| l.split(" · ").next())
+                            .unwrap_or("Video");
+                        let ext = c
+                            .get("container")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(default_ext)
+                            .to_ascii_lowercase();
+                        (
+                            serde_json::json!(format!("{quality} · {}", ext.to_uppercase())),
+                            serde_json::json!(ext),
+                        )
                     };
                     serde_json::json!({
                         "id": c.get("id"), "label": label, "kind": kind, "ext": ext,
@@ -2578,6 +2867,13 @@ mod probe_message_tests {
             "https://www.linkedin.com/search/results/content/?keywords=prism",
             "https://www.instagram.com/explore/",
             "https://www.instagram.com/someone/",
+            "https://www.instagram.com/reels/",
+            "https://www.youtube.com/",
+            "https://www.youtube.com/results?search_query=rust",
+            "https://x.com/home",
+            "https://www.reddit.com/r/videos/",
+            "https://www.tiktok.com/",
+            "https://www.twitch.tv/",
         ] {
             assert!(not_a_single_video(url).is_some(), "{url}");
         }
@@ -2590,7 +2886,12 @@ mod probe_message_tests {
             "https://www.instagram.com/p/DBx1yZ2abc/",
             "https://www.instagram.com/reel/DBx1yZ2abc/",
             "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
-            "https://x.com/home",
+            "https://www.youtube.com/live/aqz-KE-bpKQ",
+            "https://x.com/user/status/1234567890",
+            "https://www.reddit.com/r/videos/comments/abc123/cool_clip/",
+            "https://www.tiktok.com/@creator/video/7123456789",
+            "https://www.twitch.tv/videos/123456789",
+            "https://www.twitch.tv/shroud",
         ] {
             assert!(not_a_single_video(url).is_none(), "{url}");
         }

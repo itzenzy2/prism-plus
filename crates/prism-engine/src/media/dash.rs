@@ -170,20 +170,24 @@ fn representation_segments(
         let media = t.media.clone().expect("filtered");
         let timescale = t.timescale.unwrap_or(1).max(1);
         let start_number = t.startNumber.unwrap_or(1);
+        let pto = t.presentationTimeOffset.unwrap_or(0);
         let init = t
             .initialization
             .clone()
             .or_else(|| t.Initialization.as_ref().and_then(|i| i.sourceURL.clone()));
         if let Some(init) = init {
             out.push(seg(
-                &fill_template(&init, &rid, start_number, 0, bw)?,
-                None,
+                &fill_template(&init, &rid, start_number, pto, bw)?,
+                t.Initialization
+                    .as_ref()
+                    .and_then(|i| i.range.as_deref())
+                    .and_then(parse_byte_range),
                 true,
             )?);
         }
         if let Some(tl) = &t.SegmentTimeline {
-            let end_time = period_secs.map(|s| (s * timescale as f64).round() as u64);
-            let mut time = 0u64;
+            let end_time = period_secs.map(|s| pto.saturating_add((s * timescale as f64).round() as u64));
+            let mut time = pto;
             let mut number = start_number;
             for s in &tl.segments {
                 if let Some(st) = s.t {
@@ -230,7 +234,7 @@ fn representation_segments(
                 return Err(too_many_segments());
             }
             for n in 0..count {
-                let time = (n as f64 * d) as u64;
+                let time = pto.saturating_add((n as f64 * d) as u64);
                 out.push(seg(
                     &fill_template(&media, &rid, start_number + n, time, bw)?,
                     None,
@@ -277,13 +281,72 @@ fn representation_segments(
         return Ok(out);
     }
 
-    // SegmentBase or a bare BaseURL: the representation is a single file.
+    // SegmentBase or a bare BaseURL: if SegmentBase declares a separate Initialization URL,
+    // prepend it; otherwise the representation is a single self-contained file.
+    if let Some(sb) = rep
+        .SegmentBase
+        .as_ref()
+        .or(adapt.SegmentBase.as_ref())
+        .or(period.SegmentBase.as_ref())
+        && let Some(init) = &sb.Initialization
+        && let Some(init_url) = init.sourceURL.as_deref().filter(|u| !u.trim().is_empty())
+    {
+        out.push(seg(
+            init_url,
+            init.range.as_deref().and_then(parse_byte_range),
+            true,
+        )?);
+        out.push(MediaSegment {
+            url: base,
+            range: None,
+            key: None,
+            is_init: false,
+        });
+        return Ok(out);
+    }
     Ok(vec![MediaSegment {
         url: base,
         range: None,
         key: None,
         is_init: false,
     }])
+}
+
+fn parse_frame_rate(s: Option<&str>) -> Option<f64> {
+    let raw = s?.trim();
+    if let Some((num, den)) = raw.split_once('/') {
+        let n: f64 = num.trim().parse().ok()?;
+        let d: f64 = den.trim().parse().ok()?;
+        return (d > 0.0 && n > 0.0).then_some(n / d);
+    }
+    let v: f64 = raw.parse().ok()?;
+    (v > 0.0).then_some(v)
+}
+
+fn track_ext_for(a: &AdaptationSet, r: &Representation, is_audio: bool) -> &'static str {
+    let mime = r
+        .mimeType
+        .as_deref()
+        .or(a.mimeType.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let codecs = r
+        .codecs
+        .as_deref()
+        .or(a.codecs.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if mime.contains("webm")
+        || codecs.contains("vp8")
+        || codecs.contains("vorbis")
+        || (is_audio && codecs.contains("opus") && !mime.contains("mp4"))
+    {
+        "webm"
+    } else if is_audio {
+        "m4a"
+    } else {
+        "mp4"
+    }
 }
 
 fn is_protected(a: &AdaptationSet, r: &Representation) -> bool {
@@ -298,7 +361,7 @@ fn select_video<'a>(
     let height = |i: usize| reps[i].1.height.or(reps[i].0.height);
     let idx: Vec<usize> = (0..reps.len()).collect();
     match sel {
-        VariantSelection::Best => idx
+        VariantSelection::Best | VariantSelection::AudioOnly => idx
             .iter()
             .copied()
             .max_by_key(bw)
@@ -318,36 +381,98 @@ fn select_video<'a>(
     }
 }
 
-/// Lists every video representation an MPD declares, in the same order `select_video`/
-/// `VariantSelection::Index` uses. The URL is the manifest URL itself for every entry
-/// (DASH representations are selected by index within the one manifest, not a separate
-/// per-quality URL the way HLS variants are) — display/debug only, not needed for download.
+/// Lists every video (or audio-only) representation an MPD declares, in the same order
+/// `select_video`/`VariantSelection::Index` uses. Also exposes live/multi-period metadata,
+/// codecs, fps, duration, estimated size, and separate audio tracks.
 pub(crate) fn list_variants(text: &str, url: &Url) -> Result<Vec<super::Variant>, EngineError> {
     let mpd = dash_mpd_core::parse(text).map_err(|e| dash_err(format!("invalid MPD: {e}")))?;
-    if mpd.mpdtype.as_deref() == Some("dynamic") {
-        return Err(unsupported("live DASH streams"));
-    }
-    let period = match mpd.periods.as_slice() {
-        [p] => p,
-        [] => return Err(dash_err("manifest has no period")),
-        _ => return Err(unsupported("multi-period DASH manifests")),
+    let is_live = mpd.mpdtype.as_deref() == Some("dynamic");
+    let Some(period) = mpd.periods.first() else {
+        return Err(dash_err("manifest has no period"));
     };
+    let duration = period
+        .duration
+        .or(mpd.mediaPresentationDuration)
+        .map(|d| d.as_secs_f64())
+        .filter(|d| *d > 0.0);
     let video: Vec<(&AdaptationSet, &Representation)> = period
         .adaptations
         .iter()
         .filter(dash_mpd_core::is_video_adaptation)
         .flat_map(|a| a.representations.iter().map(move |r| (a, r)))
         .collect();
+    let audio: Vec<(&AdaptationSet, &Representation)> = period
+        .adaptations
+        .iter()
+        .filter(dash_mpd_core::is_audio_adaptation)
+        .flat_map(|a| a.representations.iter().map(move |r| (a, r)))
+        .collect();
+    let audio_tracks: Vec<super::AudioTrackInfo> = audio
+        .iter()
+        .enumerate()
+        .map(|(i, (a, r))| super::AudioTrackInfo {
+            id: r.id.clone().unwrap_or_else(|| format!("a{i}")),
+            lang: a.lang.clone(),
+            name: a.lang.clone(),
+            url: None,
+            bandwidth: r.bandwidth,
+            codecs: r.codecs.clone().or_else(|| a.codecs.clone()),
+            default: i == 0,
+        })
+        .collect();
     if video.is_empty() {
-        return Err(unsupported("DASH manifest without video representations"));
+        if audio.is_empty() {
+            return Err(unsupported("DASH manifest without audio or video representations"));
+        }
+        return Ok(audio
+            .iter()
+            .map(|(a, r)| {
+                let est_size = match (duration, r.bandwidth) {
+                    (Some(dur), Some(bw)) if !is_live => Some(((dur * bw as f64) / 8.0) as u64),
+                    _ => None,
+                };
+                super::Variant {
+                    url: url.clone(),
+                    bandwidth: r.bandwidth,
+                    width: None,
+                    height: None,
+                    codecs: r.codecs.clone().or_else(|| a.codecs.clone()),
+                    fps: None,
+                    duration,
+                    est_size,
+                    is_live,
+                    has_audio: true,
+                    is_audio_only: true,
+                    audio_tracks: Vec::new(),
+                    kind: Some(MediaKind::Dash),
+                }
+            })
+            .collect());
     }
+    let best_audio_bw = audio.iter().filter_map(|(_, r)| r.bandwidth).max().unwrap_or(0);
     Ok(video
         .iter()
-        .map(|(a, r)| super::Variant {
-            url: url.clone(),
-            bandwidth: r.bandwidth,
-            width: r.width.or(a.width),
-            height: r.height.or(a.height),
+        .map(|(a, r)| {
+            let total_bw = r.bandwidth.map(|b| b.saturating_add(best_audio_bw));
+            let est_size = match (duration, total_bw) {
+                (Some(dur), Some(bw)) if !is_live => Some(((dur * bw as f64) / 8.0) as u64),
+                _ => None,
+            };
+            super::Variant {
+                url: url.clone(),
+                bandwidth: r.bandwidth,
+                width: r.width.or(a.width),
+                height: r.height.or(a.height),
+                codecs: r.codecs.clone().or_else(|| a.codecs.clone()),
+                fps: parse_frame_rate(r.frameRate.as_deref().or(a.frameRate.as_deref())),
+                duration,
+                est_size,
+                is_live,
+                has_audio: !audio.is_empty(),
+                is_audio_only: false,
+                audio_tracks: audio_tracks.clone(),
+                kind: Some(MediaKind::Dash),
+            }
         })
         .collect())
 }
@@ -384,14 +509,14 @@ pub(crate) fn plan_from_mpd(
         .flat_map(|a| a.representations.iter().map(move |r| (a, r)))
         .collect();
     let mut tracks = Vec::new();
-    if !video.is_empty() {
+    if sel != VariantSelection::AudioOnly && !video.is_empty() {
         let (a, r) = video[select_video(&video, sel)?];
         if is_protected(a, r) {
             return Err(unsupported("DRM-protected DASH (ContentProtection)"));
         }
         tracks.push(Track {
             id: r.id.clone().unwrap_or_else(|| "video".into()),
-            ext: "mp4",
+            ext: track_ext_for(a, r, false),
             segments: representation_segments(period, a, r, &base, period_secs)?,
         });
     }
@@ -406,7 +531,7 @@ pub(crate) fn plan_from_mpd(
         }
         tracks.push(Track {
             id: r.id.clone().unwrap_or_else(|| "audio".into()),
-            ext: "m4a",
+            ext: track_ext_for(a, r, true),
             segments: representation_segments(period, a, r, &base, period_secs)?,
         });
     }

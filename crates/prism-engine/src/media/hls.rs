@@ -78,7 +78,7 @@ fn attribute<'a>(list: &'a str, name: &str) -> Option<&'a str> {
                 None => (after.trim(), ""),
             },
         };
-        if key.trim() == name {
+        if key.trim().eq_ignore_ascii_case(name) {
             return Some(value);
         }
         rest = tail.trim_start();
@@ -95,19 +95,98 @@ fn scan_map_keys(text: &str) -> Vec<Option<Option<RawKey>>> {
     let mut key: Option<RawKey> = None;
     let mut pending: Option<Option<RawKey>> = None;
     for line in text.lines().map(str::trim) {
-        if let Some(attrs) = line.strip_prefix("#EXT-X-KEY:") {
-            // Only AES-128 encrypts the whole resource; NONE (and anything else) does not.
-            key = (attribute(attrs, "METHOD") == Some("AES-128")).then(|| RawKey {
-                uri: attribute(attrs, "URI").map(str::to_owned),
-                iv: attribute(attrs, "IV").map(str::to_owned),
-            });
-        } else if line.starts_with("#EXT-X-MAP:") {
+        if let Some(attrs) = strip_tag_ci(line, "#EXT-X-KEY:") {
+            // Only AES-128 encrypts the whole resource; NONE turns encryption off.
+            // Ignore SAMPLE-AES/other fallback keys if an AES-128 key was already declared.
+            if let Some(method) = attribute(attrs, "METHOD") {
+                if method.eq_ignore_ascii_case("AES-128") {
+                    key = Some(RawKey {
+                        uri: attribute(attrs, "URI").map(str::to_owned),
+                        iv: attribute(attrs, "IV").map(str::to_owned),
+                    });
+                } else if method.eq_ignore_ascii_case("NONE") {
+                    key = None;
+                }
+            }
+        } else if strip_tag_ci(line, "#EXT-X-MAP:").is_some() {
             pending = Some(key.clone());
         } else if !line.is_empty() && !line.starts_with('#') {
             out.push(pending.take());
         }
     }
     out
+}
+
+/// Case-insensitive tag prefix strip (e.g. `#EXT-X-KEY:`).
+fn strip_tag_ci<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    if line.len() >= tag.len() && line[..tag.len()].eq_ignore_ascii_case(tag) {
+        Some(&line[tag.len()..])
+    } else {
+        None
+    }
+}
+
+/// Scans segment-level `#EXT-X-KEY` tags in line order, preserving an active `AES-128` key even
+/// when a playlist ALSO declares a `SAMPLE-AES` / FairPlay fallback key on the same segment
+/// (which `m3u8-rs` would otherwise overwrite into `KeyMethod::SampleAES`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SegmentKeyState {
+    None,
+    Aes128(RawKey),
+    Unsupported(String),
+}
+
+fn scan_segment_keys(text: &str) -> Vec<SegmentKeyState> {
+    let mut out = Vec::new();
+    let mut state = SegmentKeyState::None;
+    let mut saw_aes_in_group = false;
+    for line in text.lines().map(str::trim) {
+        if let Some(attrs) = strip_tag_ci(line, "#EXT-X-KEY:") {
+            if let Some(method) = attribute(attrs, "METHOD") {
+                if method.eq_ignore_ascii_case("NONE") {
+                    state = SegmentKeyState::None;
+                    saw_aes_in_group = false;
+                } else if method.eq_ignore_ascii_case("AES-128") {
+                    state = SegmentKeyState::Aes128(RawKey {
+                        uri: attribute(attrs, "URI").map(str::to_owned),
+                        iv: attribute(attrs, "IV").map(str::to_owned),
+                    });
+                    saw_aes_in_group = true;
+                } else if !saw_aes_in_group {
+                    state = SegmentKeyState::Unsupported(method.to_ascii_uppercase());
+                }
+            }
+        } else if !line.is_empty() && !line.starts_with('#') {
+            out.push(state.clone());
+            saw_aes_in_group = false;
+        }
+    }
+    out
+}
+
+fn is_audio_only_variant(v: &VariantStream) -> bool {
+    if v.resolution.is_some() {
+        return false;
+    }
+    let Some(c) = v.codecs.as_deref() else {
+        return false;
+    };
+    let lower = c.to_ascii_lowercase();
+    let has_video = lower.contains("avc")
+        || lower.contains("hvc")
+        || lower.contains("hev")
+        || lower.contains("av01")
+        || lower.contains("vp09")
+        || lower.contains("vp9")
+        || lower.contains("vp8")
+        || lower.contains("mp4v");
+    let has_audio = lower.contains("mp4a")
+        || lower.contains("ac-3")
+        || lower.contains("ec-3")
+        || lower.contains("opus")
+        || lower.contains("flac")
+        || lower.contains("mp3");
+    has_audio && !has_video
 }
 
 /// Picks a variant index according to `sel` (variants in manifest order).
@@ -121,22 +200,54 @@ pub(crate) fn choose_variant(
     let best = |it: &mut dyn Iterator<Item = (usize, &&VariantStream)>| {
         it.max_by_key(|(_, v)| v.bandwidth).map(|(i, _)| i)
     };
+    let has_video_variants = variants.iter().any(|v| !is_audio_only_variant(v));
     match sel {
-        VariantSelection::Best => Ok(best(&mut variants.iter().enumerate()).expect("non-empty")),
+        VariantSelection::Best => {
+            if has_video_variants {
+                Ok(best(
+                    &mut variants
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| !is_audio_only_variant(v)),
+                )
+                .expect("non-empty"))
+            } else {
+                Ok(best(&mut variants.iter().enumerate()).expect("non-empty"))
+            }
+        }
         VariantSelection::MaxHeight(h) => {
             let fitting = best(&mut variants.iter().enumerate().filter(|(_, v)| {
-                v.resolution
-                    .as_ref()
-                    .is_some_and(|r| r.height <= u64::from(h))
+                !is_audio_only_variant(v)
+                    && v.resolution
+                        .as_ref()
+                        .is_some_and(|r| r.height <= u64::from(h))
             }));
             Ok(fitting.unwrap_or_else(|| {
                 variants
                     .iter()
                     .enumerate()
+                    .filter(|(_, v)| !has_video_variants || !is_audio_only_variant(v))
                     .min_by_key(|(_, v)| v.bandwidth)
                     .map(|(i, _)| i)
-                    .expect("non-empty")
+                    .unwrap_or(0)
             }))
+        }
+        VariantSelection::AudioOnly => {
+            if let Some(i) = best(
+                &mut variants
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| is_audio_only_variant(v)),
+            ) {
+                Ok(i)
+            } else {
+                Ok(variants
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, v)| v.bandwidth)
+                    .map(|(i, _)| i)
+                    .expect("non-empty"))
+            }
         }
         VariantSelection::Index(i) if i < variants.len() => Ok(i),
         VariantSelection::Index(i) => Err(hls_err(format!(
@@ -155,23 +266,94 @@ pub(crate) fn list_variants(
     base_url: &Url,
 ) -> Result<Vec<super::Variant>, EngineError> {
     Ok(match parse(text)? {
-        Playlist::MediaPlaylist(_) => vec![super::Variant {
-            url: base_url.clone(),
-            bandwidth: None,
-            width: None,
-            height: None,
-        }],
-        Playlist::MasterPlaylist(master) => master
-            .variants
-            .iter()
-            .filter(|v| !v.is_i_frame)
-            .map(|v| super::Variant {
-                url: base_url.join(&v.uri).unwrap_or_else(|_| base_url.clone()),
-                bandwidth: Some(v.bandwidth),
-                width: v.resolution.as_ref().map(|r| r.width),
-                height: v.resolution.as_ref().map(|r| r.height),
-            })
-            .collect(),
+        Playlist::MediaPlaylist(media) => {
+            let dur: f64 = media.segments.iter().map(|s| f64::from(s.duration)).sum();
+            vec![super::Variant {
+                url: base_url.clone(),
+                bandwidth: None,
+                width: None,
+                height: None,
+                codecs: None,
+                fps: None,
+                duration: (dur > 0.0).then_some(dur),
+                est_size: None,
+                is_live: !media.end_list,
+                has_audio: true,
+                is_audio_only: false,
+                audio_tracks: Vec::new(),
+                kind: Some(MediaKind::Hls),
+            }]
+        }
+        Playlist::MasterPlaylist(master) => {
+            let all_audio: Vec<super::AudioTrackInfo> = master
+                .alternatives
+                .iter()
+                .filter(|a| a.media_type == AlternativeMediaType::Audio && a.uri.is_some())
+                .enumerate()
+                .map(|(idx, a)| super::AudioTrackInfo {
+                    id: format!("{}:{idx}", a.group_id),
+                    lang: a.language.clone(),
+                    name: (!a.name.trim().is_empty()).then(|| a.name.clone()),
+                    url: a.uri.as_deref().and_then(|u| base_url.join(u).ok()),
+                    bandwidth: None,
+                    codecs: None,
+                    default: a.default || a.autoselect,
+                })
+                .collect();
+            master
+                .variants
+                .iter()
+                .filter(|v| !v.is_i_frame)
+                .map(|v| {
+                    let group_audio: Vec<super::AudioTrackInfo> = match v.audio.as_deref() {
+                        Some(g) => master
+                            .alternatives
+                            .iter()
+                            .filter(|a| {
+                                a.media_type == AlternativeMediaType::Audio
+                                    && a.group_id == g
+                                    && a.uri.is_some()
+                            })
+                            .enumerate()
+                            .map(|(idx, a)| super::AudioTrackInfo {
+                                id: format!("{}:{idx}", a.group_id),
+                                lang: a.language.clone(),
+                                name: (!a.name.trim().is_empty()).then(|| a.name.clone()),
+                                url: a.uri.as_deref().and_then(|u| base_url.join(u).ok()),
+                                bandwidth: None,
+                                codecs: None,
+                                default: a.default || a.autoselect,
+                            })
+                            .collect(),
+                        None => all_audio.clone(),
+                    };
+                    let audio_only = is_audio_only_variant(v);
+                    let codecs_has_audio = v.codecs.as_deref().is_some_and(|c| {
+                        let l = c.to_ascii_lowercase();
+                        l.contains("mp4a")
+                            || l.contains("ac-3")
+                            || l.contains("ec-3")
+                            || l.contains("opus")
+                            || l.contains("flac")
+                    });
+                    super::Variant {
+                        url: base_url.join(&v.uri).unwrap_or_else(|_| base_url.clone()),
+                        bandwidth: Some(v.bandwidth),
+                        width: v.resolution.as_ref().map(|r| r.width),
+                        height: v.resolution.as_ref().map(|r| r.height),
+                        codecs: v.codecs.clone(),
+                        fps: v.frame_rate,
+                        duration: None,
+                        est_size: None,
+                        is_live: false,
+                        has_audio: audio_only || !group_audio.is_empty() || codecs_has_audio || v.codecs.is_none(),
+                        is_audio_only: audio_only,
+                        audio_tracks: group_audio,
+                        kind: Some(MediaKind::Hls),
+                    }
+                })
+                .collect()
+        }
     })
 }
 
@@ -229,50 +411,83 @@ pub(crate) fn build_track(
             .map_err(|e| hls_err(format!("bad URI {u:?}: {e}")))
     };
     let map_keys = scan_map_keys(text);
+    let seg_keys = scan_segment_keys(text);
     // Without a one-to-one match the scan can't be trusted; init sections are then taken as
     // unencrypted.
     let map_keys_usable = map_keys.len() == media.segments.len();
+    let seg_keys_usable = seg_keys.len() == media.segments.len();
     let mut key: Option<(Arc<Url>, Option<[u8; 16]>)> = None;
-    let mut map: Option<(Url, Option<(u64, u64)>)> = None;
+    let mut map: Option<(Url, Option<(u64, u64)>, Option<RawKey>)> = None;
+    let mut prev_raw_key: Option<RawKey> = None;
     let mut last_end: HashMap<Url, u64> = HashMap::new();
     let mut segments = Vec::with_capacity(media.segments.len() + 1);
     // Segment URLs repeat the playlist's base URL: a long base times many short lines would
     // otherwise expand a playlist of a few megabytes into gigabytes.
     let mut budget = UrlBudget::default();
     for (i, s) in media.segments.iter().enumerate() {
-        // m3u8-rs rejects `METHOD=NONE` without an IV (inverted check) and keeps such a tag as
-        // an unknown tag; honour it here so encryption switches off as the playlist says.
-        if s.unknown_tags.iter().any(|t| {
-            t.tag == "X-KEY"
-                && t.rest
-                    .as_deref()
-                    .is_some_and(|r| r.to_ascii_uppercase().contains("METHOD=NONE"))
-        }) {
-            key = None;
-        }
-        if let Some(k) = &s.key {
-            key = match &k.method {
-                KeyMethod::None => None,
-                KeyMethod::AES128 => {
-                    let uri = k
-                        .uri
-                        .as_deref()
-                        .ok_or_else(|| hls_err("AES-128 key without URI"))?;
-                    let url = join(uri)?;
-                    budget.charge(&url)?;
-                    Some((Arc::new(url), resolve_iv(k.iv.as_deref())?))
+        if seg_keys_usable {
+            match &seg_keys[i] {
+                SegmentKeyState::None => {
+                    key = None;
+                    prev_raw_key = None;
                 }
-                KeyMethod::SampleAES => {
+                SegmentKeyState::Aes128(raw) => {
+                    if prev_raw_key.as_ref() != Some(raw) {
+                        let uri = raw
+                            .uri
+                            .as_deref()
+                            .ok_or_else(|| hls_err("AES-128 key without URI"))?;
+                        let url = join(uri)?;
+                        budget.charge(&url)?;
+                        key = Some((Arc::new(url), resolve_iv(raw.iv.as_deref())?));
+                        prev_raw_key = Some(raw.clone());
+                    }
+                }
+                SegmentKeyState::Unsupported(m) if m == "SAMPLE-AES" => {
                     return Err(EngineError::Unsupported {
                         message: "SAMPLE-AES encrypted HLS (DRM)".into(),
                     });
                 }
-                KeyMethod::Other(m) => {
+                SegmentKeyState::Unsupported(m) => {
                     return Err(EngineError::Unsupported {
                         message: format!("HLS encryption method {m}"),
                     });
                 }
-            };
+            }
+        } else {
+            // Fallback when raw line scan length mismatches m3u8-rs segment count.
+            if s.unknown_tags.iter().any(|t| {
+                t.tag.eq_ignore_ascii_case("X-KEY")
+                    && t.rest
+                        .as_deref()
+                        .is_some_and(|r| r.to_ascii_uppercase().contains("METHOD=NONE"))
+            }) {
+                key = None;
+            }
+            if let Some(k) = &s.key {
+                key = match &k.method {
+                    KeyMethod::None => None,
+                    KeyMethod::AES128 => {
+                        let uri = k
+                            .uri
+                            .as_deref()
+                            .ok_or_else(|| hls_err("AES-128 key without URI"))?;
+                        let url = join(uri)?;
+                        budget.charge(&url)?;
+                        Some((Arc::new(url), resolve_iv(k.iv.as_deref())?))
+                    }
+                    KeyMethod::SampleAES => {
+                        return Err(EngineError::Unsupported {
+                            message: "SAMPLE-AES encrypted HLS (DRM)".into(),
+                        });
+                    }
+                    KeyMethod::Other(m) => {
+                        return Err(EngineError::Unsupported {
+                            message: format!("HLS encryption method {m}"),
+                        });
+                    }
+                };
+            }
         }
         if let Some(m) = &s.map {
             let url = join(&m.uri)?;
@@ -280,17 +495,17 @@ pub(crate) fn build_track(
                 let start = r.offset.unwrap_or(0);
                 (start, start + r.length)
             });
-            if map.as_ref() != Some(&(url.clone(), range)) {
-                map = Some((url.clone(), range));
+            let raw = map_keys
+                .get(i)
+                .filter(|_| map_keys_usable)
+                .cloned()
+                .flatten()
+                .flatten();
+            if map.as_ref() != Some(&(url.clone(), range, raw.clone())) {
+                map = Some((url.clone(), range, raw.clone()));
                 // The init section is encrypted with the AES-128 key in effect at its MAP tag
                 // (RFC 8216 §4.3.2.5). Without an IV attribute, the sequence number of the
                 // following segment is used, as ffmpeg and yt-dlp do.
-                let raw = map_keys
-                    .get(i)
-                    .filter(|_| map_keys_usable)
-                    .cloned()
-                    .flatten()
-                    .flatten();
                 let key = match raw {
                     Some(k) => {
                         let uri = k
@@ -382,36 +597,75 @@ pub(crate) async fn plan(
         Playlist::MasterPlaylist(master) => {
             let variants: Vec<&VariantStream> =
                 master.variants.iter().filter(|v| !v.is_i_frame).collect();
-            let v = variants[choose_variant(&variants, sel)?];
-            let vurl = url
-                .join(&v.uri)
-                .map_err(|e| hls_err(format!("bad variant URI: {e}")))?;
-            let (vtext, vfinal) = fetch_text(client, &headers.for_url(&vurl), &vurl).await?;
-            let mut tracks = vec![build_track(
-                vurl.to_string(),
-                TrackKind::Main,
-                &vtext,
-                &media_of(&vtext)?,
-                &vfinal,
-            )?];
-            if let Some(alt) = v
-                .audio
-                .as_deref()
-                .and_then(|g| choose_audio(&master.alternatives, g))
-            {
-                let aurl = url
-                    .join(alt.uri.as_deref().expect("filtered"))
-                    .map_err(|e| hls_err(format!("bad audio URI: {e}")))?;
-                let (atext, afinal) = fetch_text(client, &headers.for_url(&aurl), &aurl).await?;
-                tracks.push(build_track(
-                    aurl.to_string(),
-                    TrackKind::Audio,
-                    &atext,
-                    &media_of(&atext)?,
-                    &afinal,
-                )?);
+            if sel == VariantSelection::AudioOnly {
+                // Prefer an explicit `#EXT-X-MEDIA:TYPE=AUDIO` track with its own URI when present.
+                let mut audio_alts: Vec<&AlternativeMedia> = master
+                    .alternatives
+                    .iter()
+                    .filter(|a| a.media_type == AlternativeMediaType::Audio && a.uri.is_some())
+                    .collect();
+                audio_alts.sort_by_key(|a| (!a.default, !a.autoselect));
+                if let Some(alt) = audio_alts.first().copied() {
+                    let aurl = url
+                        .join(alt.uri.as_deref().expect("filtered"))
+                        .map_err(|e| hls_err(format!("bad audio URI: {e}")))?;
+                    let (atext, afinal) =
+                        fetch_text(client, &headers.for_url(&aurl), &aurl).await?;
+                    vec![build_track(
+                        aurl.to_string(),
+                        TrackKind::Audio,
+                        &atext,
+                        &media_of(&atext)?,
+                        &afinal,
+                    )?]
+                } else {
+                    let v = variants[choose_variant(&variants, VariantSelection::AudioOnly)?];
+                    let vurl = url
+                        .join(&v.uri)
+                        .map_err(|e| hls_err(format!("bad variant URI: {e}")))?;
+                    let (vtext, vfinal) =
+                        fetch_text(client, &headers.for_url(&vurl), &vurl).await?;
+                    vec![build_track(
+                        vurl.to_string(),
+                        TrackKind::Audio,
+                        &vtext,
+                        &media_of(&vtext)?,
+                        &vfinal,
+                    )?]
+                }
+            } else {
+                let v = variants[choose_variant(&variants, sel)?];
+                let vurl = url
+                    .join(&v.uri)
+                    .map_err(|e| hls_err(format!("bad variant URI: {e}")))?;
+                let (vtext, vfinal) = fetch_text(client, &headers.for_url(&vurl), &vurl).await?;
+                let mut tracks = vec![build_track(
+                    vurl.to_string(),
+                    TrackKind::Main,
+                    &vtext,
+                    &media_of(&vtext)?,
+                    &vfinal,
+                )?];
+                if let Some(alt) = v
+                    .audio
+                    .as_deref()
+                    .and_then(|g| choose_audio(&master.alternatives, g))
+                {
+                    let aurl = url
+                        .join(alt.uri.as_deref().expect("filtered"))
+                        .map_err(|e| hls_err(format!("bad audio URI: {e}")))?;
+                    let (atext, afinal) =
+                        fetch_text(client, &headers.for_url(&aurl), &aurl).await?;
+                    tracks.push(build_track(
+                        aurl.to_string(),
+                        TrackKind::Audio,
+                        &atext,
+                        &media_of(&atext)?,
+                        &afinal,
+                    )?);
+                }
+                tracks
             }
-            tracks
         }
     };
     Ok(MediaPlan {

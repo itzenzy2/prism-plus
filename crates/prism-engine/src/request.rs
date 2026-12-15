@@ -247,6 +247,8 @@ pub enum MediaKind {
     Hls,
     /// MPEG-DASH.
     Dash,
+    /// Paired direct video + audio streams downloaded and muxed together (e.g. Reddit/Vimeo/Bilibili).
+    Paired,
 }
 
 /// Which video variant/representation to download.
@@ -261,19 +263,27 @@ pub enum VariantSelection {
     /// Index into the master playlist's variant list / the MPD's video representations
     /// (sorted as they appear in the manifest).
     Index(usize),
+    /// Best audio-only rendition from the manifest.
+    AudioOnly,
 }
 
 /// An HLS/DASH download job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaRequest {
-    /// Master/media playlist or MPD URL.
+    /// Master/media playlist, MPD URL, or primary video URL (for [`MediaKind::Paired`]).
     pub url: Url,
+    /// Optional separate audio stream URL (used with [`MediaKind::Paired`]).
+    #[serde(default)]
+    pub audio_url: Option<Url>,
     /// Stream kind.
     #[serde(default)]
     pub kind: MediaKind,
     /// Variant selection.
     #[serde(default)]
     pub variant: VariantSelection,
+    /// HTTP protocol preference (defaults to `Auto` so HTTP/2 CDNs work cleanly).
+    #[serde(default = "default_media_http")]
+    pub http: HttpPreference,
     /// Extra request headers.
     #[serde(default)]
     pub headers: Vec<(String, String)>,
@@ -311,13 +321,19 @@ fn default_true() -> bool {
     true
 }
 
+fn default_media_http() -> HttpPreference {
+    HttpPreference::Auto
+}
+
 impl MediaRequest {
     /// A request for `url` saved into `dir` with default options.
     pub fn new(url: Url, dir: impl Into<PathBuf>) -> Self {
         Self {
             url,
+            audio_url: None,
             kind: MediaKind::Auto,
             variant: VariantSelection::Best,
+            http: HttpPreference::Auto,
             headers: Vec::new(),
             cookies: None,
             referer: None,
@@ -362,6 +378,9 @@ pub struct VariantProbeRequest {
     /// Proxy; `None` = engine default.
     #[serde(default)]
     pub proxy: Option<ProxyConfig>,
+    /// HTTP protocol preference (defaults to `Auto` so HTTP/2 CDNs don't 403).
+    #[serde(default = "default_media_http")]
+    pub http: HttpPreference,
 }
 
 #[cfg(test)]

@@ -95,19 +95,33 @@ fn pipe_input_format(ext: &str) -> Option<&'static str> {
     }
 }
 
-/// Appends the shared MP4 output arguments (`-c copy`, optional `-movie_timescale 1000`,
-/// optional `-movflags +faststart`, `-f mp4`, `<out>`).
-fn push_mp4_output_args(a: &mut Vec<OsString>, out: &Path, timescale: bool, faststart: bool) {
+/// Appends the shared mux output arguments (`-c copy`, optional `-movie_timescale 1000`,
+/// optional `-movflags +faststart`, `-f <format>`, `<out>`).
+fn push_output_args(a: &mut Vec<OsString>, out: &Path, timescale: bool, faststart: bool) {
     a.extend(["-c", "copy"].map(OsString::from));
-    if timescale {
+    let ext = out
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let format = match ext.as_str() {
+        "webm" => "webm",
+        "mkv" => "matroska",
+        "m4a" => "ipod",
+        "aac" => "adts",
+        "mp3" => "mp3",
+        "opus" | "ogg" => "ogg",
+        _ => "mp4",
+    };
+    let is_mp4_family = matches!(format, "mp4" | "ipod");
+    if timescale && is_mp4_family {
         // ffmpeg 9.1's automatic movie timescale breaks the audio of long files on Apple's
         // players (64-bit edit lists, #241).
         a.extend(["-movie_timescale", "1000"].map(OsString::from));
     }
-    if faststart {
+    if faststart && is_mp4_family {
         a.extend(["-movflags", "+faststart"].map(OsString::from));
     }
-    a.extend(["-f", "mp4"].map(OsString::from));
+    a.extend(["-f", format].map(OsString::from));
     a.push(out.into());
 }
 
@@ -129,7 +143,7 @@ fn pipe_mux_args(
     }
     let audio_from = if inputs.len() == 1 { "0:a?" } else { "1:a?" };
     a.extend(["-map", "0:v?", "-map", audio_from].map(OsString::from));
-    push_mp4_output_args(&mut a, out, timescale, faststart);
+    push_output_args(&mut a, out, timescale, faststart);
     a
 }
 
@@ -157,7 +171,7 @@ fn concat_parts_args(
     .into();
     a.extend(["-i".into(), list_file.into()]);
     a.extend(["-map", "0:v?", "-map", "0:a?"].map(OsString::from));
-    push_mp4_output_args(&mut a, out, timescale, faststart);
+    push_output_args(&mut a, out, timescale, faststart);
     a
 }
 

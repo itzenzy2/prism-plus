@@ -87,11 +87,13 @@ pub struct VideoCapture {
     pub browser: Option<BrowserSession>,
 }
 
-/// Cookies and user agent of the browser tab a video request came from.
+/// Cookies, user agent, referer, and headers of the browser tab a video request came from.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BrowserSession {
     pub cookies: Option<String>,
     pub user_agent: Option<String>,
+    pub referer: Option<String>,
+    pub headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

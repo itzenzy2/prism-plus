@@ -38,7 +38,7 @@ use crate::progress::{
     Completed, DownloadEvent, DownloadState, ProbeInfo, SegmentStatus, SegmentView,
 };
 use crate::request::{
-    ConflictPolicy, HttpPreference, MediaKind, MediaRequest, VariantProbeRequest,
+    ConflictPolicy, MediaKind, MediaRequest, VariantProbeRequest,
 };
 use crate::resume::{MediaResumeState, RESUME_STATE_VERSION, ResumeKind, ResumeState};
 use crate::storage;
@@ -110,6 +110,32 @@ impl MediaPlan {
     }
 }
 
+/// A separate audio track declared in a manifest (`#EXT-X-MEDIA` / DASH audio `AdaptationSet`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrackInfo {
+    /// Track identifier (group/lang/representation ID).
+    pub id: String,
+    /// Optional language tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    /// Human-readable track name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Direct playlist/media URL when declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<Url>,
+    /// Bits per second, when declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth: Option<u64>,
+    /// Codec string, when declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codecs: Option<String>,
+    /// Whether this track is marked default/autoselect.
+    #[serde(default)]
+    pub default: bool,
+}
+
 /// A manifest-declared variant/representation, shared shape between the HLS and DASH
 /// parsers — not yet chosen for download.
 #[derive(Debug, Clone)]
@@ -118,6 +144,15 @@ pub(crate) struct Variant {
     pub bandwidth: Option<u64>,
     pub width: Option<u64>,
     pub height: Option<u64>,
+    pub codecs: Option<String>,
+    pub fps: Option<f64>,
+    pub duration: Option<f64>,
+    pub est_size: Option<u64>,
+    pub is_live: bool,
+    pub has_audio: bool,
+    pub is_audio_only: bool,
+    pub audio_tracks: Vec<AudioTrackInfo>,
+    pub kind: Option<MediaKind>,
 }
 
 /// A manifest-declared variant, as returned by [`list_variants`]. `index` is exactly what
@@ -135,6 +170,33 @@ pub struct VariantInfo {
     pub width: Option<u64>,
     /// Pixel height, when the manifest declares one.
     pub height: Option<u64>,
+    /// Codec string, when declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codecs: Option<String>,
+    /// Frame rate in frames per second, when declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    /// Stream duration in seconds, when known from the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    /// Estimated total byte size, when duration and bandwidth are known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_size: Option<u64>,
+    /// Whether the manifest declares a live stream.
+    #[serde(default)]
+    pub is_live: bool,
+    /// Whether this stream carries audio (muxed or via separate audio tracks).
+    #[serde(default)]
+    pub has_audio: bool,
+    /// Whether this variant is audio-only.
+    #[serde(default)]
+    pub is_audio_only: bool,
+    /// Separate audio tracks declared in the manifest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_tracks: Vec<AudioTrackInfo>,
+    /// Detected manifest kind (`hls` or `dash`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MediaKind>,
 }
 
 /// Lists every variant/representation a manifest declares, without downloading anything —
@@ -149,7 +211,7 @@ pub async fn list_variants(
             .proxy
             .clone()
             .unwrap_or_else(|| cfg.default_proxy.clone()),
-        http: HttpPreference::Http1Only,
+        http: probe.http,
         connect_timeout: cfg.connect_timeout,
         read_timeout: cfg.read_timeout,
         user_agent: probe
@@ -181,6 +243,15 @@ pub async fn list_variants(
             bandwidth: v.bandwidth,
             width: v.width,
             height: v.height,
+            codecs: v.codecs,
+            fps: v.fps,
+            duration: v.duration,
+            est_size: v.est_size,
+            is_live: v.is_live,
+            has_audio: v.has_audio,
+            is_audio_only: v.is_audio_only,
+            audio_tracks: v.audio_tracks,
+            kind: v.kind.or(Some(kind)),
         })
         .collect())
 }
@@ -532,6 +603,7 @@ async fn run_live_feeder(
     live: Arc<LiveQueue>,
     ffmpeg: PathBuf,
     ext: &'static str,
+    out_ext: String,
     plan: MediaPlan,
     work_dir: PathBuf,
     part_index: usize,
@@ -540,7 +612,7 @@ async fn run_live_feeder(
     stop: CancellationToken,
     job: Arc<JobShared>,
 ) -> Result<FeederOutcome, EngineError> {
-    let part_name = format!("part-{part_index:04}.mp4");
+    let part_name = format!("part-{part_index:04}.{out_ext}");
     let part_path = work_dir.join(&part_name);
     let init_cache_path = work_dir.join("init-latest.bin");
     let total = plan.total_segments();
@@ -750,23 +822,27 @@ impl Fetch {
         if let Some(k) = keys.get(uri) {
             return Ok(*k);
         }
-        let resp = self
-            .client
-            .get(uri.clone())
-            .headers(self.headers.for_url(uri))
-            .send()
-            .await
-            .map_err(|e| EngineError::network(error_chain(&e)))?;
-        if !resp.status().is_success() {
-            return Err(EngineError::Http {
-                status: resp.status().as_u16(),
-            });
-        }
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| EngineError::network(error_chain(&e)))?;
-        let key: [u8; 16] = body.as_ref().try_into().map_err(|_| EngineError::Hls {
+        let body: Vec<u8> = if uri.scheme().eq_ignore_ascii_case("data") {
+            decode_data_uri(uri.as_str())?
+        } else {
+            let resp = self
+                .client
+                .get(uri.clone())
+                .headers(self.headers.for_url(uri))
+                .send()
+                .await
+                .map_err(|e| EngineError::network(error_chain(&e)))?;
+            if !resp.status().is_success() {
+                return Err(EngineError::Http {
+                    status: resp.status().as_u16(),
+                });
+            }
+            resp.bytes()
+                .await
+                .map_err(|e| EngineError::network(error_chain(&e)))?
+                .to_vec()
+        };
+        let key: [u8; 16] = body.as_slice().try_into().map_err(|_| EngineError::Hls {
             message: format!("AES-128 key has {} bytes, expected 16", body.len()),
         })?;
         keys.insert(uri.clone(), key);
@@ -853,6 +929,9 @@ impl Fetch {
             self.progress
                 .downloaded
                 .fetch_sub((before - data.len()) as u64, Ordering::Relaxed);
+        }
+        if !seg.is_init {
+            data = strip_disguised_image_prefix(data);
         }
         Ok(data)
     }
@@ -959,10 +1038,74 @@ fn concat_tracks(plan: &MediaPlan, work_dir: &Path) -> std::io::Result<Vec<PathB
     Ok(out)
 }
 
+/// Decodes an inline RFC 2397 `data:` URI (used by some HLS playlists for AES-128 keys).
+fn decode_data_uri(raw: &str) -> Result<Vec<u8>, EngineError> {
+    use base64::Engine as _;
+    let rest = raw
+        .strip_prefix("data:")
+        .or_else(|| raw.strip_prefix("DATA:"))
+        .ok_or_else(|| EngineError::Hls {
+            message: "invalid data: key URI".into(),
+        })?;
+    let (meta, payload) = rest.split_once(',').ok_or_else(|| EngineError::Hls {
+        message: "malformed data: key URI (missing comma)".into(),
+    })?;
+    let is_b64 = meta
+        .split(';')
+        .any(|p| p.trim().eq_ignore_ascii_case("base64"));
+    if is_b64 {
+        let cleaned: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .map_err(|e| EngineError::Hls {
+                message: format!("invalid base64 AES-128 key: {e}"),
+            })
+    } else {
+        Ok(percent_encoding::percent_decode_str(payload)
+            .collect::<Vec<u8>>())
+    }
+}
+
+/// Strips fake PNG/GIF/JPEG/BMP/WebP headers prepended to disguised MPEG-TS / fMP4 segments.
+fn strip_disguised_image_prefix(mut data: Vec<u8>) -> Vec<u8> {
+    if data.len() < 16 {
+        return data;
+    }
+    let disguised = data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.starts_with(b"GIF87a")
+        || data.starts_with(b"GIF89a")
+        || data.starts_with(&[0xFF, 0xD8, 0xFF])
+        || data.starts_with(b"BM")
+        || (data.starts_with(b"RIFF") && &data[8..12] == b"WEBP");
+    if !disguised {
+        return data;
+    }
+    let limit = data.len().min(2048);
+    // Look for MPEG-TS sync byte 0x47 repeating 188 bytes later.
+    for i in 1..limit {
+        if data[i] == 0x47
+            && data.get(i + 188) == Some(&0x47)
+            && (i + 376 >= data.len() || data.get(i + 376) == Some(&0x47))
+        {
+            data.drain(..i);
+            return data;
+        }
+    }
+    // Look for an ISO BMFF / fMP4 box (`ftyp`, `styp`, `moof`).
+    for i in 4..limit.saturating_sub(4) {
+        if matches!(&data[i..i + 4], b"ftyp" | b"styp" | b"moof") {
+            let start = i - 4;
+            data.drain(..start);
+            return data;
+        }
+    }
+    data
+}
+
 /// Detects the stream kind from the requested kind, URL and content.
 fn detect_kind(kind: MediaKind, url: &Url, text: &str) -> Result<MediaKind, EngineError> {
     match kind {
-        MediaKind::Hls | MediaKind::Dash => Ok(kind),
+        MediaKind::Hls | MediaKind::Dash | MediaKind::Paired => Ok(kind),
         MediaKind::Auto => {
             let path = url.path().to_ascii_lowercase();
             if path.ends_with(".m3u8")
@@ -978,6 +1121,25 @@ fn detect_kind(kind: MediaKind, url: &Url, text: &str) -> Result<MediaKind, Engi
                 })
             }
         }
+    }
+}
+
+fn direct_ext_for_url(url: &Url, fallback: &'static str) -> &'static str {
+    let p = url.path().to_ascii_lowercase();
+    if p.ends_with(".webm") {
+        "webm"
+    } else if p.ends_with(".m4a") {
+        "m4a"
+    } else if p.ends_with(".aac") {
+        "aac"
+    } else if p.ends_with(".mp3") {
+        "mp3"
+    } else if p.ends_with(".opus") || p.ends_with(".ogg") {
+        "opus"
+    } else if p.ends_with(".mp4") || p.ends_with(".m4v") || p.ends_with(".m4s") {
+        "mp4"
+    } else {
+        fallback
     }
 }
 
@@ -1047,7 +1209,7 @@ async fn run_inner(
             .proxy
             .clone()
             .unwrap_or_else(|| cfg.default_proxy.clone()),
-        http: HttpPreference::Http1Only,
+        http: req.http,
         connect_timeout: cfg.connect_timeout,
         read_timeout: cfg.read_timeout,
         user_agent: req
@@ -1067,21 +1229,56 @@ async fn run_inner(
         req.url.clone(),
     );
 
-    // Resolve the manifest.
-    let own_headers = headers.for_url(&req.url);
-    let (text, manifest_url) = tokio::select! {
-        r = fetch_text(&client, &own_headers, &req.url) => r.map_err(fail)?,
-        _ = job.stop.cancelled() => return Err(Box::new((stopped(job), None))),
-    };
-    let kind = detect_kind(req.kind, &manifest_url, &text).map_err(fail)?;
-    let plan = tokio::select! {
-        r = async {
-            match kind {
-                MediaKind::Dash => dash::plan(&client, &own_headers, &manifest_url, &text, req.variant).await,
-                _ => hls::plan(&client, &headers, &manifest_url, &text, req.variant).await,
-            }
-        } => r.map_err(fail)?,
-        _ = job.stop.cancelled() => return Err(Box::new((stopped(job), None))),
+    // Resolve the manifest (or construct a direct paired-track plan for split video + audio URLs).
+    let (manifest_url, kind, plan) = if req.kind == MediaKind::Paired || req.audio_url.is_some() {
+        let mut tracks = vec![Track {
+            id: req.url.to_string(),
+            ext: direct_ext_for_url(&req.url, "mp4"),
+            segments: vec![MediaSegment {
+                url: req.url.clone(),
+                range: None,
+                key: None,
+                is_init: false,
+            }],
+        }];
+        if let Some(audio_url) = &req.audio_url {
+            tracks.push(Track {
+                id: audio_url.to_string(),
+                ext: direct_ext_for_url(audio_url, "m4a"),
+                segments: vec![MediaSegment {
+                    url: audio_url.clone(),
+                    range: None,
+                    key: None,
+                    is_init: false,
+                }],
+            });
+        }
+        (
+            req.url.clone(),
+            MediaKind::Paired,
+            MediaPlan {
+                kind: MediaKind::Paired,
+                tracks,
+                name: name_from_manifest(&req.url),
+            },
+        )
+    } else {
+        let own_headers = headers.for_url(&req.url);
+        let (text, manifest_url) = tokio::select! {
+            r = fetch_text(&client, &own_headers, &req.url) => r.map_err(fail)?,
+            _ = job.stop.cancelled() => return Err(Box::new((stopped(job), None))),
+        };
+        let kind = detect_kind(req.kind, &manifest_url, &text).map_err(fail)?;
+        let plan = tokio::select! {
+            r = async {
+                match kind {
+                    MediaKind::Dash => dash::plan(&client, &own_headers, &manifest_url, &text, req.variant).await,
+                    _ => hls::plan(&client, &headers, &manifest_url, &text, req.variant).await,
+                }
+            } => r.map_err(fail)?,
+            _ = job.stop.cancelled() => return Err(Box::new((stopped(job), None))),
+        };
+        (manifest_url, kind, plan)
     };
     if plan.total_segments() == 0 {
         return Err(fail(EngineError::Unsupported {
@@ -1154,13 +1351,45 @@ async fn run_inner(
                 )
             }
             None => {
-                let ext = match (can_remux, kind) {
-                    (true, _) | (false, MediaKind::Dash) => "mp4",
-                    _ => "ts",
+                let all_webm = !plan.tracks.is_empty()
+                    && plan.tracks.iter().all(|t| t.ext == "webm");
+                let has_webm = plan.tracks.iter().any(|t| t.ext == "webm");
+                let audio_only = req.variant == crate::request::VariantSelection::AudioOnly
+                    && plan.tracks.len() == 1;
+                let default_ext = if can_remux {
+                    if all_webm {
+                        "webm"
+                    } else if has_webm {
+                        "mkv"
+                    } else if audio_only {
+                        match plan.tracks[0].ext {
+                            "webm" => "webm",
+                            "aac" => "aac",
+                            "mp3" => "mp3",
+                            "opus" => "opus",
+                            _ => "m4a",
+                        }
+                    } else {
+                        "mp4"
+                    }
+                } else {
+                    plan.tracks
+                        .first()
+                        .map(|t| t.ext)
+                        .unwrap_or(if kind == MediaKind::Dash { "mp4" } else { "ts" })
                 };
                 let name = match &req.destination.file_name {
-                    Some(n) if !n.trim().is_empty() => filename::sanitize(n),
-                    _ => filename::sanitize(&format!("{}.{ext}", plan.name)),
+                    Some(n) if !n.trim().is_empty() => {
+                        let clean = filename::sanitize(n);
+                        // Avoid muxing WebM tracks into an .mp4 path (ffmpeg rejects VP8/Vorbis in MP4).
+                        if can_remux && has_webm && clean.to_ascii_lowercase().ends_with(".mp4") {
+                            let stem = &clean[..clean.len() - 4];
+                            format!("{stem}.{default_ext}")
+                        } else {
+                            clean
+                        }
+                    }
+                    _ => filename::sanitize(&format!("{}.{default_ext}", plan.name)),
                 };
                 std::fs::create_dir_all(&req.destination.dir)
                     .map_err(|e| fail(EngineError::from_io(&e, 0)))?;
@@ -1265,10 +1494,16 @@ async fn run_inner(
             max_window_ahead,
         ));
         let part_index = streamed_parts.len();
+        let out_ext = final_path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| "mp4".into());
         let handle = tokio::spawn(run_live_feeder(
             live.clone(),
             ffmpeg.clone(),
             plan.tracks[0].ext,
+            out_ext,
             plan.clone(),
             work_dir.clone(),
             part_index,
@@ -1381,7 +1616,11 @@ async fn run_inner(
             }
             many if !many.is_empty() => {
                 job.start_merge();
-                let tmp = part_path_for(&final_path, ".remux.mp4");
+                let remux_ext = final_path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| "mp4".into());
+        let tmp = part_path_for(&final_path, &format!(".remux.{remux_ext}"));
                 let job_p = job.clone();
                 tokio::select! {
                     r = remux::concat_mp4_parts(
@@ -1423,7 +1662,11 @@ async fn run_inner(
             });
             start += track.segments.len();
         }
-        let tmp = part_path_for(&final_path, ".remux.mp4");
+        let remux_ext = final_path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| "mp4".into());
+        let tmp = part_path_for(&final_path, &format!(".remux.{remux_ext}"));
         let job_p = job.clone();
         tokio::select! {
             r = remux::mux_from_segments(
@@ -1658,5 +1901,86 @@ mod tests {
         assert_eq!(f2, dir.path().join("v (1).mp4"));
         std::fs::write(dir.path().join("x.mp4"), b"1").unwrap();
         assert!(claim_work_dir(dir.path(), "x.mp4", ".prismpart", ConflictPolicy::Fail).is_err());
+    }
+
+    #[test]
+    fn decodes_data_uri_aes_keys() {
+        // 16 bytes 0x00..0x0f in base64: AAECAwQFBgcICQoLDA0ODw==
+        let key = decode_data_uri("data:application/octet-stream;base64,AAECAwQFBgcICQoLDA0ODw==").unwrap();
+        assert_eq!(key, (0u8..16).collect::<Vec<_>>());
+        assert!(decode_data_uri("data:application/octet-stream;base64,!!!invalid!!!").is_err());
+    }
+
+    #[test]
+    fn strips_fake_png_header_from_mpegts_segment() {
+        let mut disguised = b"\x89PNG\r\n\x1a\nfake-png-header-bytes".to_vec();
+        let mut ts = vec![0u8; 188 * 3];
+        ts[0] = 0x47;
+        ts[188] = 0x47;
+        ts[376] = 0x47;
+        disguised.extend_from_slice(&ts);
+        let stripped = strip_disguised_image_prefix(disguised);
+        assert_eq!(stripped.len(), ts.len());
+        assert_eq!(stripped[0], 0x47);
+        assert_eq!(stripped[188], 0x47);
+
+        // Clean MPEG-TS passes through untouched.
+        let untouched = strip_disguised_image_prefix(ts.clone());
+        assert_eq!(untouched, ts);
+    }
+
+    #[test]
+    fn dual_aes128_and_sample_aes_prefers_aes128() {
+        let text = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:2\n\
+            #EXT-X-KEY:METHOD=AES-128,URI=\"data:application/octet-stream;base64,AAECAwQFBgcICQoLDA0ODw==\"\n\
+            #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://fairplay\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n\
+            #EXTINF:2,\nseg0.ts\n#EXT-X-ENDLIST\n";
+        let base = Url::parse("https://cdn.example.com/hls/media.m3u8").unwrap();
+        let media = match m3u8_rs::parse_playlist_res(text.as_bytes()).unwrap() {
+            m3u8_rs::Playlist::MediaPlaylist(m) => m,
+            _ => panic!("expected media playlist"),
+        };
+        let track = hls::build_track("id".into(), TrackKind::Main, text, &media, &base).unwrap();
+        assert_eq!(track.segments.len(), 1);
+        assert!(track.segments[0].key.as_ref().unwrap().uri.as_str().starts_with("data:"));
+    }
+
+    #[test]
+    fn dash_audio_only_and_webm_variants() {
+        use crate::request::VariantSelection;
+        let mpd_text = r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT10S">
+ <Period id="0">
+  <AdaptationSet contentType="video" mimeType="video/webm" codecs="vp9">
+   <Representation id="v1" bandwidth="800000" width="1280" height="720" frameRate="60/1">
+    <BaseURL>video.webm</BaseURL>
+   </Representation>
+  </AdaptationSet>
+  <AdaptationSet contentType="audio" mimeType="audio/webm" codecs="opus" lang="en">
+   <Representation id="a1" bandwidth="128000">
+    <BaseURL>audio.webm</BaseURL>
+   </Representation>
+  </AdaptationSet>
+ </Period>
+</MPD>"#;
+        let url = Url::parse("https://cdn.example.com/stream.mpd").unwrap();
+        let vars = dash::list_variants(mpd_text, &url).unwrap();
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0].fps, Some(60.0));
+        assert_eq!(vars[0].duration, Some(10.0));
+        assert!(vars[0].has_audio);
+        assert_eq!(vars[0].audio_tracks.len(), 1);
+        assert_eq!(vars[0].audio_tracks[0].lang.as_deref(), Some("en"));
+
+        let parsed = dash_mpd_core::parse(mpd_text).unwrap();
+        let full = dash::plan_from_mpd(&parsed, &url, VariantSelection::Best).unwrap();
+        assert_eq!(full.tracks.len(), 2);
+        assert_eq!(full.tracks[0].ext, "webm");
+        assert_eq!(full.tracks[1].ext, "webm");
+
+        let audio_only = dash::plan_from_mpd(&parsed, &url, VariantSelection::AudioOnly).unwrap();
+        assert_eq!(audio_only.tracks.len(), 1);
+        assert_eq!(audio_only.tracks[0].id, "a1");
+        assert_eq!(audio_only.tracks[0].ext, "webm");
     }
 }

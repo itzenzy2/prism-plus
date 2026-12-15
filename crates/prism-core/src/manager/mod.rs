@@ -106,6 +106,10 @@ pub(crate) struct State {
     pub videos: HashMap<String, VideoCapture>,
     /// Recent yt-dlp probes by page URL (the in-page menu probes, then picks a format).
     pub video_probes: HashMap<String, (std::time::Instant, serde_json::Value)>,
+    /// Short negative cache for failed `probe_video` URLs so broken/feed pages don't thrash yt-dlp.
+    pub failed_video_probes: HashMap<String, (std::time::Instant, String)>,
+    /// Short-TTL cache for `probeStream` manifest variant probes.
+    pub stream_probes: HashMap<String, (std::time::Instant, serde_json::Value)>,
     pub grabbers: HashMap<String, crate::grabber::CancelFlag>,
     finish: Option<(PostAction, HashSet<String>)>,
     refresh: Option<recovery::PendingRefresh>,
@@ -232,6 +236,8 @@ impl Core {
             batches: HashMap::new(),
             videos: HashMap::new(),
             video_probes: HashMap::new(),
+            failed_video_probes: HashMap::new(),
+            stream_probes: HashMap::new(),
             grabbers: HashMap::new(),
             speed_history: HashMap::new(),
             finish: None,

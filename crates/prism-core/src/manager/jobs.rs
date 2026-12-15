@@ -15,7 +15,7 @@ use prism_engine::{
 };
 use prism_video::{
     AudioFormat, Choice, ChoiceKind, Container, OutputOptions, Plan, Probe, RequestContext,
-    SponsorBlockMode, Stage, StreamRole, SubtitleFiles, VideoOptions, YtProgress,
+    SponsorBlockMode, Stage, StreamRole, SubtitleFiles, Tool, VideoOptions, YtProgress,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -88,6 +88,7 @@ pub(crate) enum JobResult {
 #[derive(Clone)]
 pub(crate) enum Job {
     Engine(Arc<EngineJob>),
+    FfmpegStream(Arc<FfmpegStreamJob>),
     Video(Arc<VideoJob>),
     Torrent(Arc<TorrentJob>),
 }
@@ -96,12 +97,18 @@ pub(crate) struct EngineJob {
     handle: DownloadHandle,
     /// Status detail shown in the list ("Retrying in 4 s", "Server allows 4 connections").
     detail: Mutex<Option<String>>,
+    /// Automatic ffmpeg fallback when `prism-engine` reports a non-DRM `Unsupported` stream
+    /// (e.g. live HLS/DASH without `EXT-X-ENDLIST`, or multi-period ad-inserted DASH).
+    fallback: Mutex<Option<Arc<FfmpegStreamJob>>>,
 }
 
 impl Job {
     pub fn progress(&self, item: &DownloadItem) -> Progress {
         match self {
             Job::Engine(j) => {
+                if let Some(fb) = j.fallback.lock().clone() {
+                    return fb.progress(item);
+                }
                 let s = j.handle.snapshot();
                 let status = match s.state {
                     DownloadState::Probing => Status::Connecting,
@@ -129,6 +136,7 @@ impl Job {
                     fraction: s.merge_fraction,
                 }
             }
+            Job::FfmpegStream(j) => j.progress(item),
             Job::Video(j) => j.progress(item),
             Job::Torrent(j) => j.progress(item),
         }
@@ -136,13 +144,18 @@ impl Job {
 
     pub fn segments(&self) -> Vec<SegmentInfo> {
         match self {
-            Job::Engine(j) => j
-                .handle
-                .snapshot()
-                .segments
-                .iter()
-                .map(segment_info)
-                .collect(),
+            Job::Engine(j) => {
+                if j.fallback.lock().is_some() {
+                    return Vec::new();
+                }
+                j.handle
+                    .snapshot()
+                    .segments
+                    .iter()
+                    .map(segment_info)
+                    .collect()
+            }
+            Job::FfmpegStream(_) => Vec::new(),
             Job::Video(j) => j.segments(),
             Job::Torrent(_) => Vec::new(),
         }
@@ -151,7 +164,7 @@ impl Job {
     pub(super) fn http_log(&self) -> Vec<String> {
         match self {
             Job::Engine(j) => j.handle.http_log(),
-            Job::Video(_) | Job::Torrent(_) => Vec::new(),
+            Job::FfmpegStream(_) | Job::Video(_) | Job::Torrent(_) => Vec::new(),
         }
     }
 
@@ -164,7 +177,14 @@ impl Job {
 
     pub fn pause(&self) {
         match self {
-            Job::Engine(j) => j.handle.request_pause(),
+            Job::Engine(j) => {
+                if let Some(fb) = j.fallback.lock().clone() {
+                    fb.stop(StopKind::Pause);
+                } else {
+                    j.handle.request_pause();
+                }
+            }
+            Job::FfmpegStream(j) => j.stop(StopKind::Pause),
             Job::Video(j) => j.stop(StopKind::Pause),
             Job::Torrent(j) => j.stop(StopKind::Pause),
         }
@@ -172,7 +192,22 @@ impl Job {
 
     pub fn cancel(&self, delete_files: bool) {
         match self {
-            Job::Engine(j) => j.handle.cancel(delete_files),
+            Job::Engine(j) => {
+                if let Some(fb) = j.fallback.lock().clone() {
+                    fb.stop(if delete_files {
+                        StopKind::CancelDelete
+                    } else {
+                        StopKind::Cancel
+                    });
+                } else {
+                    j.handle.cancel(delete_files);
+                }
+            }
+            Job::FfmpegStream(j) => j.stop(if delete_files {
+                StopKind::CancelDelete
+            } else {
+                StopKind::Cancel
+            }),
             Job::Video(j) => j.stop(if delete_files {
                 StopKind::CancelDelete
             } else {
@@ -185,6 +220,7 @@ impl Job {
     pub fn set_speed_limit(&self, bps: u64) {
         match self {
             Job::Engine(j) => j.handle.set_speed_limit(bps),
+            Job::FfmpegStream(_) => {}
             Job::Video(j) => {
                 for h in j.handles.lock().iter() {
                     h.set_speed_limit(bps);
@@ -198,6 +234,7 @@ impl Job {
     pub fn set_connections(&self, n: u8) {
         match self {
             Job::Engine(j) => j.handle.set_connections(n),
+            Job::FfmpegStream(_) => {}
             Job::Video(j) => {
                 for h in j.handles.lock().iter() {
                     h.set_connections(n);
@@ -221,11 +258,16 @@ impl Job {
     /// Durable resume state (flushes and fsyncs data first).
     pub async fn checkpoint(&self) -> Option<serde_json::Value> {
         match self {
-            Job::Engine(j) => j
-                .handle
-                .checkpoint()
-                .await
-                .and_then(|s| serde_json::to_value(s).ok()),
+            Job::Engine(j) => {
+                if j.fallback.lock().is_some() {
+                    return None;
+                }
+                j.handle
+                    .checkpoint()
+                    .await
+                    .and_then(|s| serde_json::to_value(s).ok())
+            }
+            Job::FfmpegStream(_) => None,
             Job::Video(j) => j.checkpoint().await,
             Job::Torrent(_) => None,
         }
@@ -657,6 +699,26 @@ pub(crate) async fn probe(
 // ----- spawning -----------------------------------------------------------------------------
 
 pub(crate) fn spawn(core: &Core, item: &DownloadItem) -> Result<Job> {
+    let is_live = item
+        .request
+        .as_ref()
+        .and_then(|r| r.get("liveStream"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let extract_audio = item
+        .request
+        .as_ref()
+        .and_then(|r| r.get("extractAudio"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if is_live || extract_audio {
+        return Ok(Job::FfmpegStream(FfmpegStreamJob::spawn(
+            core,
+            item,
+            is_live,
+            extract_audio,
+        )));
+    }
     match item.kind {
         ItemKind::Http | ItemKind::Ftp => spawn_engine(core, item, false),
         ItemKind::Hls | ItemKind::Dash => spawn_engine(core, item, true),
@@ -726,10 +788,23 @@ fn spawn_engine(core: &Core, item: &DownloadItem, media: bool) -> Result<Job> {
     let limiters = limiters_for(core, item);
     let handle = if media {
         let mut m = MediaRequest::new(req.url.clone(), req.destination.dir.clone());
-        m.kind = if item.kind == ItemKind::Dash {
+        let audio_url = item
+            .request
+            .as_ref()
+            .and_then(|r| r.get("audioUrl"))
+            .and_then(|v| v.as_str())
+            .and_then(|u| Url::parse(u).ok());
+        m.audio_url = audio_url;
+        m.kind = if m.audio_url.is_some() {
+            MediaKind::Paired
+        } else if item.kind == ItemKind::Dash {
             MediaKind::Dash
         } else {
             MediaKind::Hls
+        };
+        m.http = match req.http {
+            HttpPreference::Http1Only => HttpPreference::Auto,
+            other => other,
         };
         m.headers = req.headers;
         m.cookies = req.cookies;
@@ -750,6 +825,13 @@ fn spawn_engine(core: &Core, item: &DownloadItem, media: bool) -> Result<Job> {
         {
             m.variant = sel;
         }
+        // Make sure managed ffmpeg is synced before remuxing finishes on fresh installs.
+        if core.0.ffmpeg_path.lock().is_none() && settings.video.ffmpeg_path.trim().is_empty() {
+            let c = core.clone();
+            tokio::spawn(async move {
+                c.sync_ffmpeg_path().await;
+            });
+        }
         core.0.engine.start_media(m, resume, limiters)
     } else {
         core.0.engine.start(req, resume, limiters)
@@ -757,6 +839,7 @@ fn spawn_engine(core: &Core, item: &DownloadItem, media: bool) -> Result<Job> {
     let job = Arc::new(EngineJob {
         handle: handle.clone(),
         detail: Mutex::new(None),
+        fallback: Mutex::new(None),
     });
 
     // Event listener: keep the item in sync with what the engine learns.
@@ -802,9 +885,11 @@ fn spawn_engine(core: &Core, item: &DownloadItem, media: bool) -> Result<Job> {
         }
     });
 
-    // Outcome reporter.
+    // Outcome reporter (with automatic ffmpeg fallback for non-DRM live/multi-period streams).
     let core3 = core.clone();
     let id = item.id.clone();
+    let item_for_fallback = item.clone();
+    let job_for_fallback = Arc::clone(&job);
     tokio::spawn(async move {
         let result = handle.wait().await;
         // Learn the real file name (Content-Disposition) before reporting.
@@ -814,6 +899,19 @@ fn spawn_engine(core: &Core, item: &DownloadItem, media: bool) -> Result<Job> {
                     i.file_name = name.clone();
                 }
             });
+        }
+        if media
+            && let Err(EngineError::Unsupported { message }) = &result
+            && !message.to_ascii_lowercase().contains("drm")
+            && !message.to_ascii_lowercase().contains("sample-aes")
+        {
+            let looks_live = message.to_ascii_lowercase().contains("live");
+            tracing::info!(
+                "media engine unsupported ({message}); falling back to ffmpeg stream recorder"
+            );
+            let fb = FfmpegStreamJob::spawn(&core3, &item_for_fallback, looks_live, false);
+            *job_for_fallback.fallback.lock() = Some(fb);
+            return;
         }
         let resume = || {
             handle
@@ -836,6 +934,392 @@ fn spawn_engine(core: &Core, item: &DownloadItem, media: bool) -> Result<Job> {
         let _ = core3.0.outcomes.send(JobOutcome { id, result });
     });
     Ok(Job::Engine(job))
+}
+
+// ----- ffmpeg live / multi-period / audio-extract stream job -------------------------------
+
+#[derive(Default)]
+struct FfmpegStreamState {
+    status: Status,
+    detail: Option<String>,
+    downloaded: u64,
+    speed: u64,
+}
+
+/// Records live HLS/DASH streams, handles multi-period DASH fallback, and extracts audio from
+/// direct streams via `ffmpeg`, with graceful `q` shutdown so live recordings remain playable.
+pub(crate) struct FfmpegStreamJob {
+    state: Mutex<FfmpegStreamState>,
+    cancel: CancellationToken,
+    stop: Mutex<Option<StopKind>>,
+    is_live: bool,
+}
+
+impl FfmpegStreamJob {
+    fn spawn(core: &Core, item: &DownloadItem, is_live: bool, extract_audio: bool) -> Arc<Self> {
+        let job = Arc::new(Self {
+            state: Mutex::new(FfmpegStreamState {
+                status: Status::Connecting,
+                detail: Some(if is_live {
+                    "Connecting to live stream".into()
+                } else if extract_audio {
+                    "Preparing audio extraction".into()
+                } else {
+                    "Opening stream with ffmpeg".into()
+                }),
+                ..Default::default()
+            }),
+            cancel: CancellationToken::new(),
+            stop: Mutex::new(None),
+            is_live,
+        });
+        let core = core.clone();
+        let item = item.clone();
+        let j = Arc::clone(&job);
+        tokio::spawn(async move {
+            let outcome = j.run(&core, &item, is_live, extract_audio).await;
+            let stop = *j.stop.lock();
+            let result = match (outcome, stop) {
+                (Ok((path, size)), _) => JobResult::Completed { path, size },
+                (Err(_), Some(StopKind::Cancel | StopKind::CancelDelete)) => JobResult::Cancelled,
+                (Err(_), Some(StopKind::Pause)) => JobResult::Paused { resume: None },
+                (Err(e), None) => JobResult::Failed {
+                    error: format!("{e:#}"),
+                    resume: None,
+                    resumable: Some(false),
+                },
+            };
+            let _ = core.0.outcomes.send(JobOutcome {
+                id: item.id.clone(),
+                result,
+            });
+        });
+        job
+    }
+
+    fn stop(&self, kind: StopKind) {
+        *self.stop.lock() = Some(kind);
+        self.cancel.cancel();
+    }
+
+    fn progress(&self, item: &DownloadItem) -> Progress {
+        let st = self.state.lock();
+        Progress {
+            id: item.id.clone(),
+            status: st.status,
+            downloaded: st.downloaded,
+            size: if self.is_live { None } else { item.size },
+            speed: st.speed,
+            eta_secs: None,
+            connections: if st.status == Status::Downloading { 1 } else { 0 },
+            detail: st.detail.clone(),
+            fraction: None,
+        }
+    }
+
+    async fn ensure_ffmpeg(&self, core: &Core) -> Result<PathBuf> {
+        let settings = core.settings();
+        if !settings.video.ffmpeg_path.trim().is_empty() {
+            return Ok(PathBuf::from(settings.video.ffmpeg_path.trim()));
+        }
+        if let Some(p) = core.0.ffmpeg_path.lock().clone()
+            && p.is_file()
+        {
+            return Ok(p);
+        }
+        core.sync_ffmpeg_path().await;
+        if let Some(p) = core.0.ffmpeg_path.lock().clone()
+            && p.is_file()
+        {
+            return Ok(p);
+        }
+        self.state.lock().detail = Some("Installing ffmpeg".into());
+        let c = core.clone();
+        let _ = core
+            .0
+            .video
+            .install_tool(Tool::Ffmpeg, move |p| {
+                c.emit(CoreEvent::ToolsProgress {
+                    tool: format!("{:?}", p.tool).to_lowercase(),
+                    downloaded: p.downloaded,
+                    total: p.total,
+                });
+            })
+            .await;
+        core.sync_ffmpeg_path().await;
+        Ok(core
+            .0
+            .ffmpeg_path
+            .lock()
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("ffmpeg")))
+    }
+
+    async fn run(
+        &self,
+        core: &Core,
+        item: &DownloadItem,
+        is_live: bool,
+        extract_audio: bool,
+    ) -> Result<(PathBuf, u64)> {
+        use std::ffi::OsString;
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let settings = core.settings();
+        let req = build_request(item, &settings)?;
+        std::fs::create_dir_all(&item.save_dir)
+            .with_context(|| format!("create {}", item.save_dir.display()))?;
+        let ffmpeg = self.ensure_ffmpeg(core).await?;
+        if self.cancel.is_cancelled() {
+            return Err(anyhow!("stopped"));
+        }
+
+        let file_name = if !item.file_name.trim().is_empty() {
+            super::sanitize_name(&item.file_name)
+        } else if extract_audio {
+            "audio.m4a".into()
+        } else {
+            "stream.mp4".into()
+        };
+        let final_path = prism_engine::filename::unique_path(
+            &item.save_dir,
+            &file_name,
+            "",
+            req.destination.conflict == ConflictPolicy::Overwrite,
+        )
+        .unwrap_or_else(|| item.save_dir.join(&file_name));
+        let ext = final_path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| if extract_audio { "m4a".into() } else { "mp4".into() });
+        let stem = final_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "stream".into());
+        let part_path = item
+            .save_dir
+            .join(format!("{stem}.prismpart.{ext}"));
+
+        let mut args: Vec<OsString> = [
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-y",
+            "-progress",
+            "pipe:1",
+        ]
+        .map(OsString::from)
+        .into();
+
+        if let Some(ua) = req.user_agent.as_deref().filter(|u| !u.trim().is_empty()) {
+            args.extend(["-user_agent".into(), OsString::from(ua)]);
+        }
+        let mut header_lines = String::new();
+        if let Some(r) = req.referer.as_deref().filter(|v| !v.trim().is_empty()) {
+            header_lines.push_str(&format!("Referer: {r}\r\n"));
+        }
+        if let Some(c) = req.cookies.as_deref().filter(|v| !v.trim().is_empty()) {
+            header_lines.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        for (k, v) in &req.headers {
+            if !k.trim().is_empty() && !v.trim().is_empty() {
+                header_lines.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
+        if !header_lines.is_empty() {
+            args.extend(["-headers".into(), OsString::from(header_lines)]);
+        }
+        if is_live {
+            args.extend(
+                [
+                    "-reconnect",
+                    "1",
+                    "-reconnect_streamed",
+                    "1",
+                    "-reconnect_delay_max",
+                    "5",
+                ]
+                .map(OsString::from),
+            );
+        }
+        args.extend(["-i".into(), OsString::from(req.url.as_str())]);
+
+        if extract_audio {
+            args.push("-vn".into());
+            match ext.as_str() {
+                "mp3" => args.extend(["-c:a", "libmp3lame", "-q:a", "2"].map(OsString::from)),
+                "m4a" => args.extend(["-c:a", "aac", "-b:a", "192k"].map(OsString::from)),
+                "opus" => args.extend(["-c:a", "libopus", "-b:a", "160k"].map(OsString::from)),
+                _ => args.extend(["-c:a", "copy"].map(OsString::from)),
+            }
+        } else {
+            args.extend(["-c", "copy"].map(OsString::from));
+            if ext == "mp4" && is_live {
+                // Fragmented MP4 ensures the file is 100% playable even if stopped mid-broadcast.
+                args.extend(["-movflags", "+frag_keyframe+empty_moov"].map(OsString::from));
+            }
+        }
+        args.push(part_path.as_os_str().to_os_string());
+
+        let mut cmd = tokio::process::Command::new(&ffmpeg);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
+        if let Some(ProxyConfig::Http { url, .. } | ProxyConfig::Socks5 { url, .. }) = &req.proxy {
+            cmd.env("http_proxy", url).env("https_proxy", url);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to launch ffmpeg ({})", ffmpeg.display()))?;
+        let mut stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stderr_handle = tokio::spawn(async move {
+            let Some(mut err) = stderr else {
+                return String::new();
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while let Ok(n) = err.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < 32 * 1024 {
+                    let take = (32 * 1024 - buf.len()).min(n);
+                    buf.extend_from_slice(&tmp[..take]);
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        {
+            let mut st = self.state.lock();
+            st.status = Status::Downloading;
+            st.detail = Some(if is_live {
+                "Recording live stream (click Pause/Stop to save)".into()
+            } else if extract_audio {
+                "Extracting audio".into()
+            } else {
+                "Downloading stream".into()
+            });
+        }
+
+        let state_arc = self;
+        let mut last_bytes = 0u64;
+        let mut last_tick = Instant::now();
+        let mut lines = stdout.map(|s| BufReader::new(s).lines());
+
+        let mut graceful_stop_sent = false;
+        let status = loop {
+            tokio::select! {
+                _ = self.cancel.cancelled(), if !graceful_stop_sent => {
+                    graceful_stop_sent = true;
+                    let stop_kind = *self.stop.lock();
+                    if stop_kind == Some(StopKind::CancelDelete) || !is_live {
+                        let _ = child.start_kill();
+                    } else if let Some(mut si) = stdin.take() {
+                        self.state.lock().detail = Some("Finalizing live recording".into());
+                        let _ = si.write_all(b"q\n").await;
+                        let _ = si.flush().await;
+                        drop(si);
+                        // Give ffmpeg up to 5 s to flush the trailer, then force kill.
+                        if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+                            let _ = child.start_kill();
+                        }
+                    } else {
+                        let _ = child.start_kill();
+                    }
+                }
+                line = async {
+                    match lines.as_mut() {
+                        Some(l) => l.next_line().await.ok().flatten(),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match line {
+                        Some(l) => {
+                            if let Some(raw) = l.trim().strip_prefix("total_size=")
+                                && let Ok(bytes) = raw.trim().parse::<u64>()
+                            {
+                                let now = Instant::now();
+                                let dt = now.duration_since(last_tick).as_secs_f64();
+                                let mut st = state_arc.state.lock();
+                                st.downloaded = bytes;
+                                if dt >= 0.4 {
+                                    st.speed = ((bytes.saturating_sub(last_bytes)) as f64 / dt) as u64;
+                                    last_bytes = bytes;
+                                    last_tick = now;
+                                }
+                            }
+                        }
+                        None => {
+                            lines = None;
+                        }
+                    }
+                }
+                res = child.wait() => {
+                    break res.context("waiting for ffmpeg")?;
+                }
+            }
+        };
+
+        let err_text = stderr_handle.await.unwrap_or_default();
+        let stop_kind = *self.stop.lock();
+        if stop_kind == Some(StopKind::CancelDelete) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(anyhow!("cancelled"));
+        }
+
+        let saved_size = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        // For live recordings stopped gracefully via Pause/Cancel, finalize the captured file!
+        if is_live && stop_kind.is_some() && saved_size > 0 {
+            std::fs::rename(&part_path, &final_path)
+                .or_else(|_| {
+                    std::fs::copy(&part_path, &final_path)?;
+                    std::fs::remove_file(&part_path)
+                })
+                .with_context(|| format!("moving live recording to {}", final_path.display()))?;
+            return Ok((final_path, saved_size));
+        }
+
+        if !status.success() || saved_size == 0 {
+            let _ = std::fs::remove_file(&part_path);
+            let tail = err_text
+                .lines()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            return Err(anyhow!(
+                "ffmpeg failed ({status}){}",
+                if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {tail}")
+                }
+            ));
+        }
+
+        std::fs::rename(&part_path, &final_path)
+            .or_else(|_| {
+                std::fs::copy(&part_path, &final_path)?;
+                std::fs::remove_file(&part_path)
+            })
+            .with_context(|| format!("moving output to {}", final_path.display()))?;
+        Ok((final_path, saved_size))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2066,11 +2550,13 @@ pub(crate) const PROBE_KEEP: Duration = Duration::from_secs(1800);
 const PROBE_CACHE_MAX: usize = 16;
 
 /// Canonical cache key for video probes so YouTube URLs with tracking/playlist/timestamp params
-/// (`&t=`, `&list=`, `&index=`, `&pp=`, `youtu.be/<id>`, `m.youtube.com`) share one cache slot.
+/// (`&t=`, `&list=`, `&index=`, `&pp=`, `youtu.be/<id>`, `/live/<id>`, `/embed/<id>`) and
+/// tracking query parameters on other sites share one cache slot.
 pub(super) fn canonical_probe_key(url: &str) -> String {
-    let Ok(parsed) = Url::parse(url) else {
+    let Ok(mut parsed) = Url::parse(url) else {
         return url.to_string();
     };
+    parsed.set_fragment(None);
     let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
         return url.to_string();
     };
@@ -2097,11 +2583,20 @@ pub(super) fn canonical_probe_key(url: &str) -> String {
                 {
                     return format!("https://www.youtube.com/watch?v={id}");
                 }
-            } else if let Some(mut segs) = parsed.path_segments()
-                && segs.next() == Some("shorts")
-                && let Some(id) = segs.next().filter(|id| is_yt_id(id))
-            {
-                return format!("https://www.youtube.com/shorts/{id}");
+            } else if let Some(mut segs) = parsed.path_segments() {
+                match segs.next() {
+                    Some("shorts") => {
+                        if let Some(id) = segs.next().filter(|id| is_yt_id(id)) {
+                            return format!("https://www.youtube.com/shorts/{id}");
+                        }
+                    }
+                    Some("live" | "embed" | "v") => {
+                        if let Some(id) = segs.next().filter(|id| is_yt_id(id)) {
+                            return format!("https://www.youtube.com/watch?v={id}");
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         "youtu.be" => {
@@ -2113,19 +2608,62 @@ pub(super) fn canonical_probe_key(url: &str) -> String {
                 return format!("https://www.youtube.com/watch?v={id}");
             }
         }
-        _ => {}
+        _ => {
+            // Strip common tracking query params on non-YouTube sites so repeated visits reuse cache.
+            if parsed.query().is_some() {
+                let kept: Vec<(String, String)> = parsed
+                    .query_pairs()
+                    .filter(|(k, _)| {
+                        let kl = k.to_ascii_lowercase();
+                        !kl.starts_with("utm_")
+                            && !matches!(
+                                kl.as_str(),
+                                "si" | "igsh" | "igshid" | "fbclid" | "gclid" | "pp" | "feature" | "ref" | "ref_src"
+                            )
+                    })
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                if kept.is_empty() {
+                    parsed.set_query(None);
+                } else {
+                    let mut qp = parsed.query_pairs_mut();
+                    qp.clear();
+                    for (k, v) in kept {
+                        qp.append_pair(&k, &v);
+                    }
+                }
+            }
+            return parsed.to_string();
+        }
     }
     url.to_string()
 }
+
+/// Cache key scoped by whether browser session cookies were included, so cookie-stripped probes
+/// on `ACCOUNT_LOCK_SITES` never poison an authenticated Video window probe.
+pub(super) fn scoped_probe_key(url: &str, authenticated: bool) -> String {
+    let base = canonical_probe_key(url);
+    if authenticated {
+        format!("auth:{base}")
+    } else {
+        format!("anon:{base}")
+    }
+}
+
+const PROBE_FAIL_TTL: Duration = Duration::from_secs(90);
 
 /// Keeps a page's probe for reuse, dropping expired ones and, past [`PROBE_CACHE_MAX`], the
 /// oldest.
 pub(crate) fn remember_probe(
     probes: &mut HashMap<String, (std::time::Instant, serde_json::Value)>,
-    page_url: &str,
+    key: &str,
     probe: serde_json::Value,
 ) {
-    let key = canonical_probe_key(page_url);
+    let key = if key.starts_with("auth:") || key.starts_with("anon:") {
+        key.to_string()
+    } else {
+        canonical_probe_key(key)
+    };
     probes.retain(|_, (at, _)| at.elapsed() < PROBE_KEEP);
     while probes.len() >= PROBE_CACHE_MAX && !probes.contains_key(&key) {
         let Some(oldest) = probes
@@ -2140,12 +2678,14 @@ pub(crate) fn remember_probe(
     probes.insert(key, (std::time::Instant::now(), probe));
 }
 
-fn recent_probe(core: &Core, page_url: &str) -> Option<serde_json::Value> {
-    let key = canonical_probe_key(page_url);
+fn recent_probe(core: &Core, page_url: &str, authenticated: bool) -> Option<serde_json::Value> {
+    let scoped = scoped_probe_key(page_url, authenticated);
+    let canonical = canonical_probe_key(page_url);
     let st = core.0.state.lock();
     st.video_probes
-        .get(&key)
-        .or_else(|| st.video_probes.get(page_url))
+        .get(&scoped)
+        .or_else(|| (!authenticated).then(|| st.video_probes.get(&canonical)).flatten())
+        .or_else(|| (!authenticated).then(|| st.video_probes.get(page_url)).flatten())
         .filter(|(at, _)| at.elapsed() < PROBE_REUSE)
         .map(|(_, p)| p.clone())
 }
@@ -2183,10 +2723,19 @@ async fn probe_video_cached(
     page_url: &str,
     ctx: RequestContext,
 ) -> Result<serde_json::Value> {
-    if let Some(p) = recent_probe(core, page_url) {
+    let authenticated = ctx.cookies.is_some();
+    if let Some(p) = recent_probe(core, page_url, authenticated) {
         return Ok(p);
     }
-    let key = canonical_probe_key(page_url);
+    let key = scoped_probe_key(page_url, authenticated);
+    {
+        let mut st = core.0.state.lock();
+        st.failed_video_probes
+            .retain(|_, (at, _)| at.elapsed() < PROBE_FAIL_TTL);
+        if let Some((_, err)) = st.failed_video_probes.get(&key) {
+            return Err(anyhow!("{err}"));
+        }
+    }
     let lock = core
         .0
         .probe_locks
@@ -2196,12 +2745,24 @@ async fn probe_video_cached(
         .clone();
     let res = {
         let _same_page = lock.lock().await;
-        match recent_probe(core, page_url) {
+        match recent_probe(core, page_url, authenticated) {
             Some(p) => Ok(p),
             None => {
                 let res = run_probe_video(core, page_url, ctx).await;
-                if let Ok(p) = &res {
-                    remember_probe(&mut core.0.state.lock().video_probes, page_url, p.clone());
+                match &res {
+                    Ok(p) => {
+                        let mut st = core.0.state.lock();
+                        st.failed_video_probes.remove(&key);
+                        remember_probe(&mut st.video_probes, &key, p.clone());
+                    }
+                    Err(e) => {
+                        let mut st = core.0.state.lock();
+                        if st.failed_video_probes.len() > 64 {
+                            st.failed_video_probes.clear();
+                        }
+                        st.failed_video_probes
+                            .insert(key.clone(), (std::time::Instant::now(), format!("{e:#}")));
+                    }
                 }
                 res
             }
