@@ -1264,3 +1264,184 @@ html[data-compact="true"] .grab .btn {
 html[data-compact="true"] .foot {
   padding: 5px 8px 6px;
 }
+
+/* ---- Probing Strip, MSE Stream Recorder, Bulk Selection & Inline Preview ---- */
+.probe-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 10px 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--primary-soft);
+  border: 1px dotted var(--primary-border);
+  color: var(--primary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.probe-spin {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid var(--primary-border);
+  border-top-color: var(--primary);
+  animation: prism-spin 700ms linear infinite;
+}
+
+.mse-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px dashed var(--primary-border);
+}
+
+.mse-card.is-recording {
+  background: var(--bad-bg);
+  border: 1px solid var(--bad-border);
+}
+
+.mse-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.mse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--primary);
+  flex: none;
+}
+
+.mse-dot.is-rec {
+  background: var(--bad);
+}
+
+.mse-title {
+  flex: 1;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.mse-meta {
+  font-size: 11.5px;
+  color: var(--text-2);
+  line-height: 1.35;
+}
+
+.mse-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.btn.danger {
+  background: #c23636;
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.btn.danger:hover:not(:disabled) {
+  background: #ab2d2d;
+}
+
+.pill-track.is-muxed {
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+}
+
+.bulk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 10px 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+  border: 1px solid var(--primary-border);
+}
+
+.bulk-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.bulk-all input,
+.bulk-check input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.bulk-check {
+  display: inline-flex;
+  align-items: center;
+  padding-top: 2px;
+  flex: none;
+}
+
+.bulk-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.media.is-selected {
+  border-color: var(--primary-border);
+  background: var(--surface);
+}
+
+.preview-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+}
+
+.preview-player {
+  width: 100%;
+  max-height: 168px;
+  border-radius: 4px;
+  background: #0b1318;
+  display: block;
+}
+
+.preview-audio {
+  width: 100%;
+  height: 32px;
+  display: block;
+}
+
+.preview-close {
+  align-self: flex-end;
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .probe-spin,
+  .btn.tool-btn.is-spin svg {
+    animation: none;
+  }
+}

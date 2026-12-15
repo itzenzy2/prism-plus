@@ -47,4 +47,7 @@ export const icons = {
   subtitles: (n?: number) => s('<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M7 13h4m2 0h4M7 16h6m2 0h2"/>', n),
   pause: (n?: number) => s('<rect x="6.5" y="5" width="3.5" height="14" rx="1"/><rect x="14" y="5" width="3.5" height="14" rx="1"/>', n),
   play: (n?: number) => s('<path d="m7.5 5 11 7-11 7z" fill="currentColor" stroke="none"/>', n),
+  record: (n?: number) => s('<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/>', n),
+  stop: (n?: number) => s('<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>', n),
+  checkSquare: (n?: number) => s('<rect x="4" y="4" width="16" height="16" rx="2.5"/><path d="m8.5 12.2 2.4 2.4 4.8-4.8"/>', n),
 };

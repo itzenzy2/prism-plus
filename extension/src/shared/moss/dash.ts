@@ -194,11 +194,32 @@ function drmInfo(xml: string): string | undefined {
   return `This DASH stream is DRM protected (${label}). DRM-protected streams cannot be bypassed.`;
 }
 
+function parseFrameRate(value?: string): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes('/')) {
+    const [n, d] = trimmed.split('/').map(Number);
+    if (n && d && Number.isFinite(n) && Number.isFinite(d) && d > 0) return n / d;
+    return undefined;
+  }
+  const v = Number(trimmed);
+  return Number.isFinite(v) && v > 0 ? v : undefined;
+}
+
 function periodBase(mpdXml: string, periodBody: string, mpdBase: string): string {
   const periodIdx = mpdXml.search(new RegExp(`<${PREFIX}Period\\b`, 'i'));
   const beforePeriods = periodIdx >= 0 ? mpdXml.slice(0, periodIdx) : mpdXml;
-  const ownBase = resolve(baseUrlOf(periodBody), resolve(baseUrlOf(beforePeriods), mpdBase) ?? mpdBase);
-  return ownBase ?? mpdBase;
+  const mpdLevelBase = resolve(baseUrlOf(beforePeriods), mpdBase) ?? mpdBase;
+  const periodHead = periodBody.replace(
+    new RegExp(
+      `<${PREFIX}AdaptationSet\\b[^>]*?\\/>|<${PREFIX}AdaptationSet\\b[^>]*>[\\s\\S]*?<\\/${PREFIX}AdaptationSet\\s*>`,
+      'gi',
+    ),
+    '',
+  );
+  const ownBase = resolve(baseUrlOf(periodHead), mpdLevelBase);
+  return ownBase ?? mpdLevelBase;
 }
 
 /** Parse a DASH MPD into downloadable representations. */
@@ -206,7 +227,7 @@ export function parseDashManifest(xml: string, mpdUrl: string): DashInfo {
   const mpdAttrs = parseDashAttributes(extractElements(xml, 'MPD')[0]?.attrs ?? '');
   const duration = parseIsoDuration(attr(mpdAttrs, 'mediaPresentationDuration'));
   const isLive = (attr(mpdAttrs, 'type') ?? 'static').toLowerCase() === 'dynamic';
-  const mpdBase = resolve(baseUrlOf(xml), mpdUrl) ?? mpdUrl;
+  const mpdBase = mpdUrl;
   const drmReason = drmInfo(xml);
 
   const periods = extractElements(xml, 'Period');
@@ -229,8 +250,8 @@ export function parseDashManifest(xml: string, mpdUrl: string): DashInfo {
       const setLang = attr(setAttrs, 'lang');
       const setWidth = num(attr(setAttrs, 'width'));
       const setHeight = num(attr(setAttrs, 'height'));
+      const setFps = parseFrameRate(attr(setAttrs, 'frameRate'));
       const setType = inferType(setMime, setCodecs, contentType, setWidth, setHeight);
-      if (!setType) continue;
 
       // A Representation's own BaseURL must not shadow the AdaptationSet's.
       const setBodyWithoutReps = set.body.replace(
@@ -246,15 +267,17 @@ export function parseDashManifest(xml: string, mpdUrl: string): DashInfo {
 
       for (const rep of extractElements(set.body, 'Representation')) {
         const repAttrs = parseDashAttributes(rep.attrs);
-        const repsId =
-          attr(repAttrs, 'id') ??
-          `${setType}-${num(attr(repAttrs, 'bandwidth')) ?? 0}-${num(attr(repAttrs, 'width')) ?? 0}x${num(attr(repAttrs, 'height')) ?? 0}`;
         const repBase = resolve(baseUrlOf(rep.body), setBase) ?? setBase;
         const mimeType = attr(repAttrs, 'mimeType') ?? setMime;
         const codecs = attr(repAttrs, 'codecs') ?? setCodecs;
         const width = num(attr(repAttrs, 'width')) ?? setWidth;
         const height = num(attr(repAttrs, 'height')) ?? setHeight;
+        const fps = parseFrameRate(attr(repAttrs, 'frameRate')) ?? setFps;
         const type = inferType(mimeType, codecs, contentType, width, height) ?? setType;
+        if (!type) continue;
+        const repsId =
+          attr(repAttrs, 'id') ??
+          `${type}-${num(attr(repAttrs, 'bandwidth')) ?? 0}-${width ?? 0}x${height ?? 0}`;
         const template = templateOf(rep.body) ?? setTemplate;
         const list = segmentListOf(rep.body, repBase) ?? setList;
         const initEl =
@@ -274,6 +297,7 @@ export function parseDashManifest(xml: string, mpdUrl: string): DashInfo {
           bandwidth: num(attr(repAttrs, 'bandwidth')) ?? num(attr(setAttrs, 'bandwidth')),
           width,
           height,
+          fps,
           codecs,
           mimeType,
           lang: attr(repAttrs, 'lang') ?? setLang,
@@ -309,6 +333,7 @@ export function parseDashManifest(xml: string, mpdUrl: string): DashInfo {
     duration,
     drm: Boolean(drmReason),
     drmReason,
+    multiPeriod: periods.length > 1,
     unsupported: found === 0 ? 'No downloadable representations found in this MPD.' : undefined,
   };
 }

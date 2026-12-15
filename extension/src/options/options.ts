@@ -2,7 +2,14 @@ import { api, sendInternal } from '../shared/api';
 import { localizeDocument, t } from '../shared/i18n';
 import { prismMark } from '../shared/icons';
 import type { CaptureSettings } from '../shared/protocol';
-import { DEFAULT_SETTINGS, STATE_KEY, type StoredState, normalizeState } from '../shared/settings';
+import {
+  DEFAULT_FILENAME_TEMPLATE,
+  DEFAULT_SETTINGS,
+  STATE_KEY,
+  type StoredState,
+  applyFilenameTemplate,
+  normalizeState,
+} from '../shared/settings';
 
 if (api?.runtime?.id && api.i18n) localizeDocument();
 const PREVIEW_PARAMS = new URLSearchParams(location.search);
@@ -25,6 +32,19 @@ function setStatus(text: string, kind: '' | 'ok' | 'bad' = ''): void {
   status.className = `muted small ${kind}`;
 }
 
+function updateTemplatePreview(): void {
+  const input = $<HTMLInputElement>('filenameTemplate');
+  const preview = document.getElementById('template-preview');
+  if (!input || !preview) return;
+  const rendered = applyFilenameTemplate(input.value || DEFAULT_FILENAME_TEMPLATE, {
+    title: 'Big Buck Bunny',
+    quality: '1080p',
+    host: 'vimeo.com',
+    ext: 'mp4',
+  });
+  preview.textContent = `Preview: ${rendered}`;
+}
+
 function fill(s: CaptureSettings, st?: StoredState): void {
   $<HTMLInputElement>('captureEnabled').checked = s.captureEnabled;
   $<HTMLInputElement>('extensiveDetection').checked = Boolean(st?.extensiveDetection);
@@ -32,6 +52,8 @@ function fill(s: CaptureSettings, st?: StoredState): void {
   $<HTMLInputElement>('showVideoButton').checked = s.showVideoButton;
   $<HTMLInputElement>('compactVideoButton').checked = s.videoButtonStyle === 'compact';
   $<HTMLInputElement>('videoMinDurationSecs').value = String(s.videoMinDurationSecs ?? 0);
+  $<HTMLInputElement>('filenameTemplate').value = s.filenameTemplate || DEFAULT_FILENAME_TEMPLATE;
+  updateTemplatePreview();
   $<HTMLSelectElement>('bypassKey').value = s.bypassKey;
   $<HTMLTextAreaElement>('extensions').value = s.extensions.join(' ');
   $<HTMLTextAreaElement>('mimeTypes').value = s.mimeTypes.join('\n');
@@ -53,6 +75,7 @@ function read(): Partial<CaptureSettings> {
     showVideoButton: $<HTMLInputElement>('showVideoButton').checked,
     videoButtonStyle: $<HTMLInputElement>('compactVideoButton').checked ? 'compact' : 'full',
     videoMinDurationSecs: Math.max(0, Math.floor(Number($<HTMLInputElement>('videoMinDurationSecs').value) || 0)),
+    filenameTemplate: $<HTMLInputElement>('filenameTemplate').value.trim() || DEFAULT_FILENAME_TEMPLATE,
     bypassKey: $<HTMLSelectElement>('bypassKey').value as CaptureSettings['bypassKey'],
     extensions: $<HTMLTextAreaElement>('extensions').value.split(/[\s,;]+/).filter(Boolean),
     mimeTypes: lines('mimeTypes'),
@@ -101,6 +124,25 @@ $('sync').addEventListener('click', async () => {
     fill(r.state.settings, r.state);
     setStatus(t('settingsSynced'), 'ok');
   } else setStatus(t('syncFailed', r?.error ?? t('noAnswer')), 'bad');
+});
+
+$<HTMLInputElement>('filenameTemplate').addEventListener('input', updateTemplatePreview);
+document.querySelectorAll<HTMLButtonElement>('.token-chip').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    const token = chip.dataset.token;
+    const input = $<HTMLInputElement>('filenameTemplate');
+    if (!token || !input) return;
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? input.value.length;
+    const before = input.value.slice(0, start);
+    const after = input.value.slice(end);
+    const sep = before && !/[\s._\-[({]$/.test(before) && token !== '.{ext}' ? ' ' : '';
+    input.value = `${before}${sep}${token}${after}`;
+    const pos = before.length + sep.length + token.length;
+    input.setSelectionRange(pos, pos);
+    input.focus();
+    updateTemplatePreview();
+  });
 });
 
 void load();

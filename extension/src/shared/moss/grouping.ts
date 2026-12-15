@@ -188,10 +188,14 @@ export function looksLikeMediaMagic(bytes: Uint8Array): 'mp4' | 'webm' | 'ogg' |
     const form = String.fromCharCode(bytes[8]!, bytes[9]!, bytes[10]!, bytes[11]!);
     if (form === 'AVI ' || form === 'WAVE') return 'avi';
   }
-  // ID3 MP3 or ADTS/MP3 frame sync
+  // ID3 MP3 or ADTS AAC sync
   if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) return 'mp3';
-  // MPEG-TS sync byte 0x47 every 188 bytes
-  if (bytes.length >= 377 && bytes[0] === 0x47 && bytes[188] === 0x47 && bytes[376] === 0x47) return 'ts';
+  if (bytes[0] === 0xff && (bytes[1]! & 0xf6) === 0xf0) return 'mp3';
+  // MPEG-TS sync byte 0x47 every 188 bytes (at offset 0 or after a disguised image prefix)
+  const limit = Math.min(bytes.length, 1024);
+  for (let i = 0; i + 376 < bytes.length && i < limit; i++) {
+    if (bytes[i] === 0x47 && bytes[i + 188] === 0x47 && bytes[i + 376] === 0x47) return 'ts';
+  }
   return null;
 }
 
@@ -254,12 +258,27 @@ export function looseUrlKey(url: string): string {
  * Lets page metadata replace stale filename-derived titles without ever
  * overwriting a real one.
  */
-export function isFilenameTitle(item: Pick<DetectedMedia, 'url'> & { title?: string }): boolean {
+const PLACEHOLDER_TITLES = new Set([
+  'media',
+  'hls stream',
+  'dash stream',
+  'mediasource stream',
+  'video',
+  'audio',
+  'untitled media',
+]);
+
+export function isFilenameTitle(item: Pick<DetectedMedia, 'url'> & { title?: string; host?: string }): boolean {
   if (!item.title) return true;
-  if (item.title === 'Media') return true;
+  const trimmed = item.title.trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || PLACEHOLDER_TITLES.has(lower)) return true;
+  if (item.host && lower === item.host.toLowerCase()) return true;
   try {
-    const base = decodeURIComponent(new URL(item.url).pathname.split('/').pop() ?? '');
-    return item.title === base || item.title === base.replace(/\.[a-z0-9]{1,5}$/i, '');
+    const u = new URL(item.url);
+    if (lower === u.hostname.toLowerCase()) return true;
+    const base = decodeURIComponent(u.pathname.split('/').pop() ?? '');
+    return trimmed === base || trimmed === base.replace(/\.[a-z0-9]{1,5}$/i, '');
   } catch {
     return false;
   }
@@ -387,9 +406,31 @@ function codecsHaveAudio(codecs?: string): boolean {
   return Boolean(codecs && AUDIO_CODEC_RE.test(codecs));
 }
 
+const VIDEO_CODEC_RE = /(avc|hvc|hev|vp0?[89]|av01|dvh|mp4v|h\.?26[45]|hevc)/i;
+const AUDIO_URL_HINT_RE = /(?:^|[/_.-])(?:dash_audio|audio[_-]?only|audio[_-]?\d+|faudio|cmfa|a\d{2,3}k)(?:[/_.-]|$)/i;
+
+export function looksLikeAudioOnlyUrl(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return AUDIO_URL_HINT_RE.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
 function directHasVideo(detection: DetectedMedia): boolean {
   if (detection.kind === 'audio' || detection.kind === 'subtitles') return false;
   if (detection.contentType?.toLowerCase().startsWith('audio/')) return false;
+  if (
+    detection.hasAudio === true &&
+    !detection.width &&
+    !detection.height &&
+    detection.codecs &&
+    !VIDEO_CODEC_RE.test(detection.codecs)
+  ) {
+    return false;
+  }
+  if (!detection.width && !detection.height && looksLikeAudioOnlyUrl(detection.url)) return false;
   return true;
 }
 
@@ -828,8 +869,64 @@ export function groupDetections(detections: DetectedMedia[]): MediaGroup[] {
     group.primary = primaryDetection;
     groups.push(group);
   }
+  // Pair standalone video-only progressive/M4S groups with matching audio-only detections
+  // (e.g. Reddit `DASH_1080.mp4` + `DASH_AUDIO_128.mp4`, Vimeo/Bilibili split tracks).
+  const consumedAudioIds = new Set<string>();
+  const videoOnlyDirectGroups = groups.filter(
+    (g) =>
+      g.bucket === 'direct' &&
+      g.supported &&
+      g.hasVideo &&
+      !g.hasAudio &&
+      !g.primary.youtube &&
+      !g.primary.probedFormats?.length,
+  );
+  const standaloneAudios = singles.filter((d) => d.kind === 'audio' && d.supported !== false);
+  if (videoOnlyDirectGroups.length > 0 && standaloneAudios.length > 0) {
+    for (const vg of videoOnlyDirectGroups) {
+      const vDir = (() => {
+        try {
+          const u = new URL(vg.primary.url);
+          return `${u.origin}${u.pathname.slice(0, u.pathname.lastIndexOf('/') + 1)}`;
+        } catch {
+          return '';
+        }
+      })();
+      const match =
+        standaloneAudios.find((a) => vDir && a.url.startsWith(vDir)) ??
+        standaloneAudios.find((a) => a.host === vg.primary.host && (!vg.duration || !a.duration || Math.abs(vg.duration - a.duration) <= 3)) ??
+        (videoOnlyDirectGroups.length === 1 && standaloneAudios.length === 1 ? standaloneAudios[0] : undefined);
+      if (!match) continue;
+      consumedAudioIds.add(match.id);
+      vg.hasAudio = true;
+      vg.detections = [...vg.detections, match];
+      vg.options = [
+        ...vg.options.map((opt) =>
+          opt.role === 'video'
+            ? {
+                ...opt,
+                audioUrl: match.url,
+                size: opt.size && match.size ? opt.size + match.size : opt.size,
+              }
+            : opt,
+        ),
+        {
+          id: `a:${match.id}`,
+          role: 'audio',
+          detectionId: match.id,
+          label: 'Audio track',
+          size: match.size,
+          estimatedSize: false,
+          url: match.url,
+          codecs: match.codecs,
+        },
+      ];
+    }
+  }
+
   const hasRealVideo = groups.some((g) => g.supported && g.hasVideo);
   for (const detection of singles) {
+    if (consumedAudioIds.has(detection.id)) continue;
     if (detection.kind === 'blob') {
       // Suppress informational MSE placeholders once real manifests/videos exist on the tab.
       if (hasRealVideo) continue;
@@ -852,6 +949,50 @@ export function groupDetections(detections: DetectedMedia[]): MediaGroup[] {
   const youtubeCards = groups.filter((group) => group.detections.some((d) => d.youtube));
   if (youtubeCards.length > 0 && youtubeCards.some((g) => !g.primary.embedded)) {
     return youtubeCards.sort((a, b) => b.primary.lastSeenAt - a.primary.lastSeenAt);
+  }
+
+  // Deduplicate non-YouTube `probeVideo` cards against sniffed cards on the exact same pageUrl:
+  // - If a rich multi-variant HLS/DASH card already exists (e.g. Twitch 1440p60 VOD), copy
+  //   probed title/thumbnail/duration onto it and drop the duplicate probed card.
+  // - Otherwise keep the probed card and drop redundant single-track/skeletal sniffed duplicates.
+  const probedNonYt = groups.filter((g) => !g.primary.youtube && Boolean(g.primary.probedFormats?.length));
+  if (probedNonYt.length > 0) {
+    const dropIds = new Set<string>();
+    for (const pg of probedNonYt) {
+      const pKey = pageKey(pg.primary);
+      const siblings = groups.filter(
+        (g) =>
+          g.id !== pg.id &&
+          !g.primary.youtube &&
+          !g.primary.probedFormats?.length &&
+          !g.noisy &&
+          g.bucket !== 'subtitles' &&
+          pageKey(g.primary) === pKey,
+      );
+      if (!siblings.length) continue;
+      const richManifest = siblings.find(
+        (g) => (g.bucket === 'hls' || g.bucket === 'dash') && g.options.filter((o) => o.role === 'video').length >= 2,
+      );
+      if (richManifest) {
+        if (!richManifest.thumbnail && pg.thumbnail) richManifest.thumbnail = pg.thumbnail;
+        if (!richManifest.duration && pg.duration) richManifest.duration = pg.duration;
+        if (isFilenameTitle(richManifest.primary) && pg.title) richManifest.title = pg.title;
+        dropIds.add(pg.id);
+      } else {
+        for (const s of siblings) {
+          if (s.bucket === 'hls' || s.bucket === 'dash' || s.bucket === 'direct') {
+            if (!pg.thumbnail && s.thumbnail) pg.thumbnail = s.thumbnail;
+            if (!pg.duration && s.duration) pg.duration = s.duration;
+            dropIds.add(s.id);
+          }
+        }
+      }
+    }
+    if (dropIds.size > 0) {
+      const deduped = groups.filter((g) => !dropIds.has(g.id));
+      groups.length = 0;
+      groups.push(...deduped);
+    }
   }
 
   return groups.sort((a, b) => {
@@ -920,7 +1061,16 @@ export function filterGroups(
   const needle = query.trim().toLowerCase();
   const types = new Set(filter.types);
   return groups
-    .filter((group) => types.has(group.bucket as FilterType))
+    .filter((group) => {
+      if (types.has(group.bucket as FilterType)) return true;
+      // YouTube and `probeVideo`-resolved site cards deliver adaptive video + audio rather than a plain MP4 file;
+      // keep them visible whenever any video filter (`hls`/`dash`/`direct`) is active, or `audio` if they carry audio.
+      if (group.primary.youtube || group.primary.probedFormats?.length) {
+        if (types.has('hls') || types.has('dash') || types.has('direct')) return true;
+        if (types.has('audio') && group.options.some((o) => o.role === 'audio')) return true;
+      }
+      return false;
+    })
     .filter((group) => {
       if (!needle) return true;
       const haystack = [

@@ -64,6 +64,8 @@ export const DEFAULT_VIDEO_SITES = [
   'linkedin.com',
 ];
 
+export const DEFAULT_FILENAME_TEMPLATE = '{title}';
+
 export const DEFAULT_SETTINGS: CaptureSettings = {
   captureEnabled: true,
   extensions: DEFAULT_EXTENSIONS,
@@ -75,6 +77,7 @@ export const DEFAULT_SETTINGS: CaptureSettings = {
   videoButtonStyle: 'full',
   videoSites: DEFAULT_VIDEO_SITES,
   videoMinDurationSecs: 0,
+  filenameTemplate: DEFAULT_FILENAME_TEMPLATE,
 };
 
 const BYPASS_KEYS: BypassKey[] = ['alt', 'shift', 'ctrl', 'meta', 'none'];
@@ -101,6 +104,10 @@ export function normalizeSettings(input: unknown, base: CaptureSettings = DEFAUL
       ? Math.floor(p.videoMinDurationSecs)
       : (base.videoMinDurationSecs ?? 0);
   const bypassKey = BYPASS_KEYS.includes(p.bypassKey as BypassKey) ? (p.bypassKey as BypassKey) : base.bypassKey;
+  const filenameTemplate =
+    typeof p.filenameTemplate === 'string' && p.filenameTemplate.trim().length > 0
+      ? p.filenameTemplate.trim().slice(0, 160)
+      : (base.filenameTemplate ?? DEFAULT_FILENAME_TEMPLATE);
   return {
     captureEnabled: bool('captureEnabled', base.captureEnabled),
     extensions: stringList(p.extensions, base.extensions, (s) => s.replace(/^\*?\./, '').toUpperCase()),
@@ -113,7 +120,60 @@ export function normalizeSettings(input: unknown, base: CaptureSettings = DEFAUL
       p.videoButtonStyle === 'compact' || p.videoButtonStyle === 'full' ? p.videoButtonStyle : base.videoButtonStyle,
     videoSites: stringList(p.videoSites, base.videoSites, (s) => s.toLowerCase().replace(/^\*\./, '')),
     videoMinDurationSecs,
+    filenameTemplate,
   };
+}
+
+/**
+ * Renders a user-configured Smart Naming template (`{title}`, `{quality}`, `{host}`, `{date}`, `{ext}`)
+ * into a safe filename stem (or full filename when `{ext}` or `ext` is supplied).
+ */
+export function applyFilenameTemplate(
+  template: string | undefined,
+  vars: { title?: string; quality?: string; host?: string; ext?: string; date?: string },
+): string {
+  const tpl = (template ?? '').trim() || DEFAULT_FILENAME_TEMPLATE;
+  const cleanPart = (s: string | undefined): string =>
+    (s ?? '')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const title = cleanPart(vars.title) || 'Video';
+  const quality = cleanPart(vars.quality);
+  const host = cleanPart(vars.host?.replace(/^www\./i, ''));
+  const ext = cleanPart(vars.ext?.replace(/^\./, '')).toLowerCase();
+  const date = vars.date || new Date().toISOString().slice(0, 10);
+  const hasExtToken = /\{ext\}/i.test(tpl);
+
+  let rendered = tpl.replace(/\{(title|quality|host|date|ext)\}/gi, (_m, tok: string) => {
+    switch (tok.toLowerCase()) {
+      case 'title':
+        return title;
+      case 'quality':
+        return quality;
+      case 'host':
+        return host;
+      case 'date':
+        return date;
+      case 'ext':
+        return ext;
+      default:
+        return '';
+    }
+  });
+  // Collapse empty brackets/separators left behind when an optional token (e.g. `{quality}`) is blank.
+  rendered = rendered
+    .replace(/\[\s*\]|\(\s*\)/g, '')
+    .replace(/\s+[-–—·_]\s*(?=[-–—·_]|$)/g, '')
+    .replace(/^\s*[-–—·_]+\s*|\s*[-–—·_]+\s*$/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/\.+$/g, '')
+    .trim();
+  if (!rendered) rendered = title;
+  if (ext && !hasExtToken && !rendered.toLowerCase().endsWith(`.${ext}`)) {
+    rendered = `${rendered}.${ext}`;
+  }
+  return rendered.slice(0, 180);
 }
 
 /** Persisted extension state (chrome.storage.local key `prism.state`). */

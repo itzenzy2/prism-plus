@@ -15,7 +15,7 @@ describe('extension translations', () => {
   });
 
   it('substitutes values in the English fallback', () => {
-    expect(t('sentMany', '3')).toBe('Sent 3 items to Prism');
+    expect(t('sentMany', '3')).toBe('Sent 3 items to Prism Plus');
     expect(t('captureMimeTypesHint', ['/', '-', '*'])).toBe('One per line. Entries ending in /, - or * are prefixes.');
   });
 });

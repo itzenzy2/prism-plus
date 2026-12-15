@@ -37,6 +37,8 @@ export interface CaptureSettings {
   videoSites: string[];
   /** Minimum video duration in seconds for the floating video button (0 = no limit). */
   videoMinDurationSecs?: number;
+  /** Smart filename template for extension downloads (e.g. `{title}`, `{title} [{quality}]`). */
+  filenameTemplate?: string;
 }
 
 export type VideoButtonStyle = 'full' | 'compact';
@@ -166,16 +168,24 @@ export interface VideoStream {
   mime?: string;
   size?: number;
   quality?: string;
-  /** Request headers the player used (Referer, Origin). */
+  /** Request headers the player used (Referer, Origin, Authorization, etc.). */
   headers?: Record<string, string>;
   /** One `probeStream` variant picked from the quality list, instead of the engine default. */
   variantIndex?: number;
+  /** Optional paired audio stream URL (e.g. Reddit/Vimeo/Bilibili separate audio MP4/M4S). */
+  audioUrl?: string;
+  /** Explicit track role when sending paired streams (`video` / `audio`). */
+  role?: 'video' | 'audio';
+  /** True when the stream is a live broadcast. */
+  isLive?: boolean;
 }
 
 export interface VideoRequest {
   type: 'video';
   pageUrl: string;
   title?: string;
+  /** Optional explicit filename (rendered from Smart Naming template). */
+  filename?: string;
   /** Set when the user picked a format from a `probeVideo` reply. */
   formatId?: string;
   formatLabel?: string;
@@ -183,14 +193,19 @@ export interface VideoRequest {
   streams: VideoStream[];
   /** Cookie header for the stream URL (or the page URL when `formatId` is set). */
   cookies?: string;
+  /** Extra request headers to replay (Referer, Origin, Authorization, custom playback headers). */
+  headers?: Record<string, string>;
+  referrer?: string;
   userAgent: string;
   incognito: boolean;
-  /** Optional height ceiling (short-side for portrait) for yt-dlp format selection. */
+  /** Optional height ceiling (short-side for portrait) for yt-dlp / HLS / DASH format selection. */
   maxHeight?: number;
   /** True when the video is taller than wide (portrait). */
   portrait?: boolean;
   /** True when only audio should be downloaded. */
   audioOnly?: boolean;
+  /** True when recording a live HLS/DASH stream. */
+  isLive?: boolean;
   /** Optional subtitle track URL associated with the video. */
   subtitleUrl?: string;
 }
@@ -203,6 +218,8 @@ export interface ProbeVideoRequest {
   type: 'probeVideo';
   pageUrl: string;
   cookies?: string;
+  headers?: Record<string, string>;
+  referrer?: string;
   userAgent: string;
 }
 
@@ -223,6 +240,7 @@ export interface ProbeVideoReply extends OkReply {
   title?: string;
   thumbnail?: string;
   duration?: number;
+  isPlaylist?: boolean;
   formats: VideoFormat[];
 }
 
@@ -237,6 +255,16 @@ export interface ProbeStreamRequest {
   userAgent: string;
 }
 
+export interface StreamAudioTrack {
+  id: string;
+  lang?: string;
+  name?: string;
+  url?: string;
+  bandwidth?: number;
+  codecs?: string;
+  default?: boolean;
+}
+
 /** One manifest-declared variant. `index` is what `VideoStream.variantIndex` must carry
  *  back to `video` for the app to download this exact one. */
 export interface StreamVariant {
@@ -245,6 +273,15 @@ export interface StreamVariant {
   bandwidth?: number;
   width?: number;
   height?: number;
+  codecs?: string;
+  fps?: number;
+  duration?: number;
+  estSize?: number;
+  isLive?: boolean;
+  hasAudio?: boolean;
+  isAudioOnly?: boolean;
+  audioTracks?: StreamAudioTrack[];
+  kind?: 'hls' | 'dash';
 }
 
 export interface ProbeStreamReply extends OkReply {

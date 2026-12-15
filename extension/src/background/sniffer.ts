@@ -38,6 +38,7 @@ import {
   isHttpsUrl,
   isYouTubeMediaUrl,
   isYouTubeUrl,
+  looksLikeAudioOnlyUrl,
   looksLikeManifestUrl,
   looksLikeMediaMagic,
   looseUrlKey,
@@ -54,11 +55,12 @@ import {
   youtubeTitle,
   youtubeVideoId,
 } from '../shared/moss';
+import type { MseCaptureStatus } from '../shared/messages';
 import { isExcluded, isVideoSite, locksAccount } from '../shared/rules';
 import { setTabCount } from './badge';
 import { cookieHeaderFor, tabInfo, userAgent } from './context';
 import { native } from './native';
-import { fetchRangeResource, fetchTextResource } from './probe-net';
+import { fetchRangeResource, fetchTextResource, looksSignedSingleUseUrl } from './probe-net';
 import { requestById } from './requests';
 import { getConnection, getState } from './state';
 
@@ -94,11 +96,91 @@ const originOwners = new Map<string, { tabId: number; at: number }>();
 const recent = new Map<string, number>();
 const manifestPrefixes = new Map<number, Array<{ prefix: string; id: string }>>();
 const segCounts = new Map<string, { tabId: number; id: string; count: number }>();
+const tabMseStatus = new Map<number, MseCaptureStatus>();
 let segFlushTimer: ReturnType<typeof setTimeout> | null = null;
 const youtubeReadAt = new Map<number, number>();
 const youtubeRetries = new Map<number, number>();
 
 const session = (api.storage as typeof api.storage & { session?: chrome.storage.StorageArea }).session;
+const SW_META_KEY = 'sw_meta_v1';
+let swMetaHydrated = false;
+let swMetaHydratePromise: Promise<void> | null = null;
+let swMetaPersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+interface SwMetaSnapshot {
+  originOwners?: Array<[string, { tabId: number; at: number }]>;
+  tabFrameOrigins?: Array<[number, string[]]>;
+  pages?: Array<[number, string]>;
+  manifestPrefixes?: Array<[number, Array<{ prefix: string; id: string }>]>;
+  tabMeta?: Array<[number, TabPageMeta]>;
+  tabEmbedUrls?: Array<[number, string[]]>;
+}
+
+function scheduleSwMetaPersist(): void {
+  if (!session) return;
+  if (swMetaPersistTimer) clearTimeout(swMetaPersistTimer);
+  swMetaPersistTimer = setTimeout(() => {
+    swMetaPersistTimer = null;
+    const now = Date.now();
+    const snap: SwMetaSnapshot = {
+      originOwners: [...originOwners.entries()].filter(([, v]) => now - v.at <= ORIGIN_TTL_MS).slice(-MAX_ORIGIN_OWNERS),
+      tabFrameOrigins: [...tabFrameOrigins.entries()].map(([id, set]) => [id, [...set].slice(0, 24)]),
+      pages: [...pages.entries()].slice(-80),
+      manifestPrefixes: [...manifestPrefixes.entries()].map(([id, arr]) => [id, arr.slice(-40)]),
+      tabMeta: [...tabMeta.entries()].slice(-80),
+      tabEmbedUrls: [...tabEmbedUrls.entries()].map(([id, set]) => [id, [...set].slice(0, 8)]),
+    };
+    session.set({ [SW_META_KEY]: snap }).catch(() => {});
+  }, 400);
+}
+
+function ensureSwMetaLoaded(): Promise<void> {
+  if (swMetaHydrated || !session) {
+    swMetaHydrated = true;
+    return Promise.resolve();
+  }
+  if (!swMetaHydratePromise) {
+    swMetaHydratePromise = session
+      .get(SW_META_KEY)
+      .then((r) => {
+        const snap = r?.[SW_META_KEY] as SwMetaSnapshot | undefined;
+        if (!snap || typeof snap !== 'object') return;
+        const now = Date.now();
+        for (const [k, v] of snap.originOwners ?? []) {
+          if (!originOwners.has(k) && v && now - v.at <= ORIGIN_TTL_MS) originOwners.set(k, v);
+        }
+        for (const [id, list] of snap.tabFrameOrigins ?? []) {
+          if (!tabFrameOrigins.has(id) && Array.isArray(list)) tabFrameOrigins.set(id, new Set(list));
+        }
+        for (const [id, url] of snap.pages ?? []) {
+          if (!pages.has(id) && typeof url === 'string') pages.set(id, url);
+        }
+        for (const [id, list] of snap.manifestPrefixes ?? []) {
+          if (!manifestPrefixes.has(id) && Array.isArray(list)) manifestPrefixes.set(id, list);
+        }
+        for (const [id, meta] of snap.tabMeta ?? []) {
+          if (!tabMeta.has(id) && meta && typeof meta.url === 'string') tabMeta.set(id, meta);
+        }
+        for (const [id, list] of snap.tabEmbedUrls ?? []) {
+          if (!tabEmbedUrls.has(id) && Array.isArray(list)) tabEmbedUrls.set(id, new Set(list));
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        swMetaHydrated = true;
+      });
+  }
+  return swMetaHydratePromise;
+}
+
+export function getTabMseStatus(tabId: number): MseCaptureStatus | undefined {
+  return tabMseStatus.get(tabId);
+}
+
+let hiddenIdsProvider: (tabId: number) => readonly string[] = () => [];
+export function setHiddenIdsProvider(fn: (tabId: number) => readonly string[]): void {
+  hiddenIdsProvider = fn;
+}
 
 const keyFor = (tabId: number) => `media:${tabId}`;
 const detectedKeyFor = (tabId: number) => `detected:${tabId}`;
@@ -135,7 +217,7 @@ function updateBadge(tabId: number): void {
   const detected = detectedTabs.get(tabId) ?? [];
   const groups = groupDetections(detected);
   if (groups.length) {
-    setTabCount(tabId, visibleBadgeCount(groups));
+    setTabCount(tabId, visibleBadgeCount(groups, hiddenIdsProvider(tabId)));
     return;
   }
   setTabCount(tabId, streamRowCount(tabs.get(tabId) ?? []));
@@ -209,6 +291,7 @@ async function resolveRequestTabId(details: {
   initiator?: string;
   documentUrl?: string;
 }): Promise<number | null> {
+  if (!swMetaHydrated) await ensureSwMetaLoaded();
   if (details.tabId >= 0) {
     const reqOrigin = originOf(details.documentUrl ?? details.initiator) ?? originOf(details.url);
     noteRequestOrigin(reqOrigin, details.tabId);
@@ -218,7 +301,10 @@ async function resolveRequestTabId(details: {
         set = new Set();
         tabFrameOrigins.set(details.tabId, set);
       }
-      if (set.size < 24) set.add(reqOrigin);
+      if (set.size < 24 && !set.has(reqOrigin)) {
+        set.add(reqOrigin);
+        scheduleSwMetaPersist();
+      }
     }
     return details.tabId;
   }
@@ -407,6 +493,7 @@ async function addOrMergeDetected(tabId: number, incoming: DetectedMedia): Promi
 function resetTabDetectionState(tabId: number): void {
   manifestPrefixes.delete(tabId);
   tabEmbedUrls.delete(tabId);
+  tabMseStatus.delete(tabId);
   youtubeReadAt.delete(tabId);
   youtubeRetries.delete(tabId);
   for (const [key, entry] of segCounts) {
@@ -415,6 +502,7 @@ function resetTabDetectionState(tabId: number): void {
   for (const [key] of recent) {
     if (key.includes(`:${tabId}:`)) recent.delete(key);
   }
+  scheduleSwMetaPersist();
 }
 
 export function clearTabDetected(tabId: number, keepUrl?: string): void {
@@ -456,6 +544,13 @@ function registerManifestPrefix(tabId: number, manifestUrl: string, extraUrls: s
     }
   }
   manifestPrefixes.set(tabId, list.slice(-60));
+  scheduleSwMetaPersist();
+}
+
+function hasMatchingManifestPrefix(tabId: number, url: string): boolean {
+  const list = manifestPrefixes.get(tabId);
+  if (!list?.length) return false;
+  return list.some((entry) => url.startsWith(entry.prefix));
 }
 
 function noteSegment(tabId: number, url: string): void {
@@ -504,6 +599,7 @@ async function flushSegments(): Promise<void> {
 // ---- Tab context & base detection -----------------------------------------------
 
 async function ensureTabMeta(tabId: number, fallbackUrl?: string): Promise<TabPageMeta> {
+  if (!swMetaHydrated) await ensureSwMetaLoaded();
   let meta = tabMeta.get(tabId);
   if (!meta || (!meta.url && fallbackUrl)) {
     const tab = await tabInfo(tabId);
@@ -515,6 +611,7 @@ async function ensureTabMeta(tabId: number, fallbackUrl?: string): Promise<TabPa
       favicon: tab?.favIconUrl || meta?.favicon,
     };
     tabMeta.set(tabId, meta);
+    scheduleSwMetaPersist();
   }
   return meta;
 }
@@ -724,44 +821,112 @@ async function tryNativeProbeStream(
     );
     const variants = reply.variants ?? [];
     if (!variants.length) return false;
-    const sorted = [...variants].sort(
+    const videoVariants = variants.filter((v) => !v.isAudioOnly);
+    const audioOnlyVariants = variants.filter((v) => v.isAudioOnly);
+    const sorted = [...(videoVariants.length ? videoVariants : variants)].sort(
       (a, b) => (b.height ?? 0) - (a.height ?? 0) || (b.bandwidth ?? 0) - (a.bandwidth ?? 0),
     );
     const top = sorted[0];
+    const duration = variants.find((v) => v.duration && v.duration > 0)?.duration;
+    const isLive = variants.some((v) => Boolean(v.isLive));
+    const hasAudio = variants.some((v) => v.hasAudio !== false) || audioOnlyVariants.length > 0;
+    const seenAudio = new Set<string>();
+    const collectedAudio: Array<{
+      url?: string;
+      name?: string;
+      lang?: string;
+      bandwidth?: number;
+      codecs?: string;
+      isDefault?: boolean;
+      id?: string;
+    }> = [];
+    for (const v of variants) {
+      for (const a of v.audioTracks ?? []) {
+        const key = a.url || `${a.id}:${a.lang ?? ''}:${a.name ?? ''}`;
+        if (seenAudio.has(key)) continue;
+        seenAudio.add(key);
+        collectedAudio.push({
+          url: a.url,
+          name: a.name,
+          lang: a.lang,
+          bandwidth: a.bandwidth,
+          codecs: a.codecs,
+          isDefault: a.default,
+          id: a.id,
+        });
+      }
+    }
+    for (const a of audioOnlyVariants) {
+      const key = a.url || `idx:${a.index}`;
+      if (seenAudio.has(key)) continue;
+      seenAudio.add(key);
+      collectedAudio.push({
+        url: a.url || manifestUrl,
+        bandwidth: a.bandwidth,
+        codecs: a.codecs,
+        id: `a${a.index}`,
+      });
+    }
+
     const detection = baseDetection(tabId, meta, kind, manifestUrl, 'native', headers);
     detection.width = top?.width;
     detection.height = top?.height;
+    detection.fps = top?.fps;
+    detection.codecs = top?.codecs;
+    detection.duration = duration;
+    detection.isLive = isLive;
+    detection.hasAudio = hasAudio;
     detection.supported = true;
     detection.probeState = 'done';
     if (kind === 'hls') {
       detection.hls = {
         masterUrl: manifestUrl,
-        variants: sorted.map((v) => ({
+        variants: (videoVariants.length ? sorted : []).map((v) => ({
           url: v.url || manifestUrl,
           rawIndex: v.index,
           bandwidth: v.bandwidth,
           width: v.width,
           height: v.height,
+          fps: v.fps,
+          codecs: v.codecs,
         })),
-        audio: [],
+        audio: collectedAudio.map((a) => ({
+          url: a.url,
+          name: a.name,
+          lang: a.lang,
+          type: 'audio' as const,
+          isDefault: a.isDefault,
+        })),
         subtitles: [],
+        duration,
+        isLive,
       };
       detection.title = meta.title || 'HLS stream';
     } else {
       detection.dash = {
         mpdUrl: manifestUrl,
-        video: sorted.map((v) => ({
+        video: (videoVariants.length ? sorted : []).map((v) => ({
           id: `v${v.index}`,
           rawIndex: v.index,
           type: 'video' as const,
           bandwidth: v.bandwidth,
           width: v.width,
           height: v.height,
+          fps: v.fps,
+          codecs: v.codecs,
           baseUrl: v.url || manifestUrl,
         })),
-        audio: [],
+        audio: collectedAudio.map((a, idx) => ({
+          id: a.id || `a${idx}`,
+          type: 'audio' as const,
+          bandwidth: a.bandwidth,
+          codecs: a.codecs,
+          lang: a.lang,
+          baseUrl: a.url || manifestUrl,
+        })),
         text: [],
-        isLive: false,
+        duration,
+        isLive,
       };
       detection.title = meta.title || 'DASH stream';
     }
@@ -812,20 +977,21 @@ async function processManifest(
     return;
   }
   const text = fetched.text;
+  const resolvedManifestUrl = fetched.finalUrl || manifestUrl;
   const looksDash = /<MPD[\s>]/i.test(text) || (!opts?.strictSignatureOnly && /dash\+xml/i.test(contentTypeHint ?? ''));
   const looksHls = /#EXTM3U/i.test(text) || (!opts?.strictSignatureOnly && /mpegurl/i.test(contentTypeHint ?? ''));
   if (!looksHls && !looksDash) {
     if (opts?.strictSignatureOnly) return;
-    const guessed = classifyUrl(manifestUrl, contentTypeHint);
-    if (guessed.isManifest === 'dash') return processDash(tabId, manifestUrl, text, meta, headers);
-    if (guessed.isManifest === 'hls') return processHls(tabId, manifestUrl, text, meta, headers);
+    const guessed = classifyUrl(resolvedManifestUrl, contentTypeHint);
+    if (guessed.isManifest === 'dash') return processDash(tabId, resolvedManifestUrl, text, meta, headers);
+    if (guessed.isManifest === 'hls') return processHls(tabId, resolvedManifestUrl, text, meta, headers);
     return;
   }
   if (looksDash && !looksHls) {
-    await processDash(tabId, manifestUrl, text, meta, headers);
+    await processDash(tabId, resolvedManifestUrl, text, meta, headers);
     return;
   }
-  await processHls(tabId, manifestUrl, text, meta, headers);
+  await processHls(tabId, resolvedManifestUrl, text, meta, headers);
 }
 
 async function processDirect(
@@ -902,19 +1068,27 @@ async function processDirect(
 
   if (fetched.bytes.length > 0 && isMp4Fetched && !mp4Meta?.width) {
     const wholeFileKnown = fetched.totalSize !== undefined && fetched.totalSize <= headBytes;
-    if (fetched.ok && !wholeFileKnown) {
+    const avoidExtraSignedHit = looksSignedSingleUseUrl(url) && sizeHint !== undefined && !opts?.verifyMagic;
+    if (fetched.ok && !wholeFileKnown && !avoidExtraSignedHit) {
       const tail = await fetchRangeResource(url, { referer, tailBytes: 256 * 1024, headers });
       if (tail.bytes.length > 0) mp4Meta = parseMp4Tail(tail.bytes) ?? mp4Meta;
     }
   }
 
-  const finalKind = contentKind ?? 'direct';
+  let finalKind = contentKind ?? 'direct';
+  if (
+    finalKind === 'direct' &&
+    ((mp4Meta?.hasVideo === false && mp4Meta?.hasAudio === true) ||
+      (!mp4Meta?.width && looksLikeAudioOnlyUrl(url)))
+  ) {
+    finalKind = 'audio';
+  }
   const detection = baseDetection(tabId, meta, finalKind, url, 'network', headers);
   detection.contentType = contentType;
   detection.size = fetched.totalSize ?? sizeHint;
   detection.probeState = fetched.ok ? 'done' : 'failed';
   detection.width = mp4Meta?.width;
-  detection.height = mp4Meta?.height ?? heightFromUrl(url);
+  detection.height = mp4Meta?.height ?? (finalKind === 'audio' ? undefined : heightFromUrl(url));
   detection.duration = mp4Meta?.durationSec ?? webmDuration;
   detection.hasAudio = mp4Meta?.hasAudio ?? (finalKind === 'audio' ? true : undefined);
   detection.codecs = mp4Meta?.videoCodec ?? mp4Meta?.audioCodec;
@@ -929,9 +1103,13 @@ async function processDirect(
   await addOrMergeDetected(tabId, detection);
 }
 
-async function processMse(tabId: number, mime: string): Promise<void> {
+async function processMse(tabId: number, mime: string, status?: MseCaptureStatus): Promise<void> {
   const meta = await ensureTabMeta(tabId);
   if (isYouTubeUrl(meta.url)) return;
+  if (status) {
+    tabMseStatus.set(tabId, status);
+    notify(tabId);
+  }
   const items = await getTabDetected(tabId);
   const existing = items.find((item) => item.kind === 'blob');
   const label = mime.replace(/^video\//, '').replace(/^audio\//, '') || 'MediaSource';
@@ -942,8 +1120,8 @@ async function processMse(tabId: number, mime: string): Promise<void> {
   detection.supported = false;
   detection.probeState = 'done';
   detection.unsupportedReason =
-    'MediaSource/blob stream. Use the detected manifest above or Download page with Prism.';
-  detection.error = existing ? undefined : `MSE stream (${label}) — no manifest seen yet`;
+    'MediaSource/blob stream. Use the MSE Stream Recorder above or Download page with Prism Plus.';
+  detection.error = existing ? undefined : `MSE stream (${label}) — record directly or use detected manifest`;
   await addOrMergeDetected(tabId, detection);
 }
 
@@ -1344,7 +1522,11 @@ export async function handlePageEvent(tabId: number, event: PageEvent, pageUrl?:
 
   if (event.kind === 'mse') {
     if (!st.extensiveDetection) return;
-    await processMse(tabId, event.mime || 'video/mp4');
+    if (event.mseStatus) {
+      tabMseStatus.set(tabId, event.mseStatus);
+      notify(tabId);
+    }
+    await processMse(tabId, event.mime || event.mseStatus?.mimes[0] || 'video/mp4', event.mseStatus);
     return;
   }
 
@@ -1434,7 +1616,9 @@ export async function handlePageMeta(
   if (!pageUrl || !isHttpsUrl(pageUrl)) return;
   if (isExcluded([pageUrl], st.settings.excludedSites)) return;
 
-  const navigated = Boolean(isTopFrame && prev.url && prev.url !== pageUrl && !sameYouTubePage(prev.url, pageUrl));
+  const navigated = Boolean(
+    isTopFrame && prev.url && pageOf(prev.url) !== pageOf(pageUrl) && !sameYouTubePage(prev.url, pageUrl),
+  );
   if (navigated) {
     clearTab(tabId, pageUrl);
   }
@@ -1446,6 +1630,7 @@ export async function handlePageMeta(
     favicon: meta.favicon || (navigated ? undefined : prev.favicon),
   };
   tabMeta.set(tabId, nextMeta);
+  scheduleSwMetaPersist();
 
   if (meta.title || meta.poster) {
     await updateDetected(
@@ -1486,6 +1671,14 @@ function buildRequestHeaders(requestId: string): Record<string, string> | undefi
   const headers: Record<string, string> = {};
   if (req.referer) headers.Referer = req.referer;
   if (req.origin) headers.Origin = req.origin;
+  if (req.authorization) headers.Authorization = req.authorization;
+  for (const [k, v] of Object.entries(req.headers ?? {})) {
+    const lower = k.toLowerCase();
+    if (lower.startsWith('sec-fetch-') || lower.startsWith('sec-ch-') || lower === 'upgrade-insecure-requests') {
+      continue;
+    }
+    headers[k] = v;
+  }
   return Object.keys(headers).length ? headers : undefined;
 }
 
@@ -1497,11 +1690,10 @@ async function onBeforeRequestMoss(d: chrome.webRequest.OnBeforeRequestDetails):
   const cls = classifyUrl(d.url);
   if (cls.isSegment) {
     noteSegment(tabId, d.url);
-    return;
   }
-  if (!cls.isManifest) return;
-  const headers = buildRequestHeaders(d.requestId);
-  await processManifest(tabId, d.url, undefined, headers);
+  // Manifest probing is intentionally deferred to `onHeadersReceivedAsync` / `onCompleted(fromCache)`
+  // so `onSendHeaders` has already recorded full Referer/Origin/Authorization/X-* headers and our
+  // `cache: 'force-cache'` read reuses the browser's cached copy without burning single-use tokens!
 }
 
 async function onHeadersReceivedAsync(
@@ -1560,8 +1752,25 @@ async function onHeadersReceivedAsync(
   }
 
   if (mossCls.isSegment) {
-    noteSegment(tabId, d.url);
-    return;
+    if (hasMatchingManifestPrefix(tabId, d.url)) {
+      noteSegment(tabId, d.url);
+      return;
+    }
+    // Standalone progressive `.m4s`/`.cmfv`/`.cmfa` media tracks (e.g. split video+audio streams
+    // served without a visible manifest) should be captured rather than silently discarded!
+    const segExt = extensionOf(d.url);
+    const isStandaloneFmp4 =
+      (segExt === 'm4s' || segExt === 'cmfv' || segExt === 'cmfa') &&
+      (size === undefined || size >= 128 * 1024);
+    if (!isStandaloneFmp4) {
+      noteSegment(tabId, d.url);
+      return;
+    }
+    mossCls = {
+      kind: segExt === 'cmfa' || looksLikeAudioOnlyUrl(d.url) ? 'audio' : 'direct',
+      ext: segExt,
+      isSegment: false,
+    };
   }
   if (mossCls.isManifest) {
     await processManifest(tabId, d.url, contentType, headers);
@@ -1588,22 +1797,22 @@ async function onHeadersReceivedAsync(
     return;
   }
 
-  // Extensionless `<video>`/`<audio>` media requests (`d.type === 'media'`) or `206 Partial Content` binary streams.
+  // Extensionless `<video>`/`<audio>` media requests (`d.type === 'media'`) or `206`/`200` binary streams.
   let forceKind: DetectedMedia['kind'] | undefined;
   let verifyMagic = false;
   if (!mossCls.kind) {
     const isNonMediaDoc = /^(?:text\/(?:html|css|javascript|ecmascript)|application\/(?:xhtml\+xml|json|javascript|ecmascript|pdf|zip)|image\/|font\/)/i.test(
       rawCt,
     );
+    const isBinaryOctet = !rawCt || rawCt === 'application/octet-stream' || rawCt === 'binary/octet-stream';
     if (d.type === 'media' && !isNonMediaDoc) {
       forceKind = 'direct';
     } else if (
-      d.statusCode === 206 &&
-      Boolean(contentRange) &&
-      (size === undefined || size >= MIN_AMBIGUOUS_RANGE_BYTES) &&
-      (!rawCt || rawCt === 'application/octet-stream' || rawCt === 'binary/octet-stream') &&
       d.type !== 'main_frame' &&
-      d.type !== 'sub_frame'
+      d.type !== 'sub_frame' &&
+      isBinaryOctet &&
+      ((d.statusCode === 206 && Boolean(contentRange) && (size === undefined || size >= MIN_AMBIGUOUS_RANGE_BYTES)) ||
+        (d.statusCode === 200 && size !== undefined && size >= 256 * 1024))
     ) {
       forceKind = 'direct';
       verifyMagic = true;
@@ -1641,6 +1850,7 @@ async function onHeadersReceivedAsync(
 }
 
 export function initSniffer(): void {
+  void ensureSwMetaLoaded();
   api.webRequest.onBeforeRequest.addListener(
     (d) => {
       void onBeforeRequestMoss(d).catch(() => undefined);
@@ -1674,23 +1884,28 @@ export function initSniffer(): void {
     pages.set(d.tabId, pageOf(d.url));
     tabMeta.set(d.tabId, { url: d.url, title: '' });
     clearTab(d.tabId, d.url);
+    scheduleSwMetaPersist();
   });
 
   // A single-page app shows another view without loading a page (#230).
   // Use `sameYouTubePage` so YouTube `?t=` / `&list=` URL updates do NOT wipe the active YouTube card.
   api.webNavigation?.onHistoryStateUpdated?.addListener((d) => {
     if (d.frameId !== 0) return;
-    const page = pageOf(d.url);
-    const before = pages.get(d.tabId);
-    pages.set(d.tabId, page);
-    if (before !== undefined && before !== page && !sameYouTubePage(before, d.url)) {
-      tabMeta.set(d.tabId, { url: d.url, title: '' });
-      tabFrameOrigins.delete(d.tabId);
-      clearTab(d.tabId, d.url);
-    } else {
-      const curMeta = tabMeta.get(d.tabId);
-      if (curMeta) curMeta.url = d.url;
-    }
+    void (async () => {
+      if (!swMetaHydrated) await ensureSwMetaLoaded();
+      const page = pageOf(d.url);
+      const before = pages.get(d.tabId);
+      pages.set(d.tabId, page);
+      if (before !== undefined && before !== page && !sameYouTubePage(before, d.url)) {
+        tabMeta.set(d.tabId, { url: d.url, title: '' });
+        tabFrameOrigins.delete(d.tabId);
+        clearTab(d.tabId, d.url);
+      } else {
+        const curMeta = tabMeta.get(d.tabId);
+        if (curMeta) curMeta.url = d.url;
+      }
+      scheduleSwMetaPersist();
+    })();
   });
 
   api.tabs.onUpdated?.addListener((tabId, changeInfo) => {
@@ -1705,6 +1920,7 @@ export function initSniffer(): void {
     tabs.delete(tabId);
     detectedTabs.delete(tabId);
     tabEmbedUrls.delete(tabId);
+    tabMseStatus.delete(tabId);
     tabMeta.delete(tabId);
     tabFrameOrigins.delete(tabId);
     pages.delete(tabId);
@@ -1712,6 +1928,7 @@ export function initSniffer(): void {
     for (const [origin, entry] of originOwners) {
       if (entry.tabId === tabId) originOwners.delete(origin);
     }
+    scheduleSwMetaPersist();
     session?.remove([keyFor(tabId), detectedKeyFor(tabId)]).catch(() => {});
   });
 }

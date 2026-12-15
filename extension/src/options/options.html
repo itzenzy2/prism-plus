@@ -55,7 +55,7 @@
         <section class="field toggle">
           <div>
             <label for="compactVideoButton" data-i18n="smallButton">Small button</label>
-            <p class="muted small" data-i18n="smallButtonHint">Just a round Prism icon, to cover less of the video.</p>
+            <p class="muted small" data-i18n="smallButtonHint">Just a round Prism Plus icon, to cover less of the video.</p>
           </div>
           <label class="switch"><input type="checkbox" id="compactVideoButton" /><span></span></label>
         </section>
@@ -64,6 +64,20 @@
           <label for="videoMinDurationSecs" data-i18n="videoMinDurationSecs">Minimum video duration (seconds)</label>
           <p class="muted small" data-i18n="videoMinDurationSecsHint">Shorter videos will not show the floating page button. 0 = no limit.</p>
           <input id="videoMinDurationSecs" class="tnum" type="number" min="0" step="1" />
+        </section>
+
+        <section class="field">
+          <label for="filenameTemplate" data-i18n="filenameTemplate">Smart filename template</label>
+          <p class="muted small" data-i18n="filenameTemplateHint">Customize names sent from the popup using tokens: <code>{title}</code>, <code>{quality}</code>, <code>{host}</code>, <code>{date}</code>, <code>{ext}</code>.</p>
+          <input id="filenameTemplate" type="text" class="template-input" placeholder="{title}" spellcheck="false" />
+          <div class="token-row" role="group" aria-label="Insert template token">
+            <button type="button" class="token-chip" data-token="{title}">{title}</button>
+            <button type="button" class="token-chip" data-token="{quality}">{quality}</button>
+            <button type="button" class="token-chip" data-token="{host}">{host}</button>
+            <button type="button" class="token-chip" data-token="{date}">{date}</button>
+            <button type="button" class="token-chip" data-token="{ext}">{ext}</button>
+          </div>
+          <div class="template-preview tnum" id="template-preview"></div>
         </section>
 
         <section class="field">
@@ -103,7 +117,7 @@
         </section>
 
         <section class="field">
-          <label for="videoSites" data-i18n="videoSites">Sites resolved by Prism (quality picker)</label>
+          <label for="videoSites" data-i18n="videoSites">Sites resolved by Prism Plus (quality picker)</label>
           <p class="muted small" data-i18n="videoSitesHint">On these sites the video button asks the app for available formats.</p>
           <textarea id="videoSites" rows="3" spellcheck="false"></textarea>
         </section>

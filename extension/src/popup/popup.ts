@@ -12,13 +12,14 @@ import {
   type SortMode,
   defaultOptionId,
   filterGroups,
+  formatBytes,
   formatDuration,
   groupDetections,
   hostOf,
   maxGroupHeight,
   optionSizeLabel,
 } from '../shared/moss';
-import type { ActionResult, ConnectionInfo, PopupGroupsState } from '../shared/messages';
+import type { ActionResult, ConnectionInfo, MseCaptureStatus, PopupGroupsState } from '../shared/messages';
 import type { BatchKind } from '../shared/protocol';
 import { defaultState } from '../shared/settings';
 
@@ -42,6 +43,10 @@ let filters: FilterState = { ...DEFAULT_FILTERS, types: [...DEFAULT_FILTERS.type
 let filterPanelOpen = false;
 let noiseOpen = false;
 let openMenuGroupId: string | null = null;
+let bulkMode = false;
+const selectedGroupIds = new Set<string>();
+let previewGroupId: string | null = null;
+let msePollTimer: ReturnType<typeof setInterval> | null = null;
 
 /** Remembered option ID per group.id so quality selection persists across refreshes. */
 const chosen = new Map<string, string>();
@@ -186,13 +191,24 @@ function bucketLabel(group: MediaGroup): string {
         return group.primary.probedFormats.some((f) => f.kind === 'video') ? 'Video' : 'Audio';
       }
       try {
-        const path = new URL(group.primary.url).pathname;
-        const ext = path.split('.').pop()?.toUpperCase();
-        if (ext && ext.length <= 5 && /^[A-Z0-9]+$/.test(ext)) return ext;
+        const seg = new URL(group.primary.url).pathname.split('/').pop() ?? '';
+        if (seg.includes('.')) {
+          const ext = seg.split('.').pop()?.toUpperCase();
+          if (ext && ext.length >= 2 && ext.length <= 5 && /^[A-Z0-9]+$/.test(ext)) return ext;
+        }
       } catch {
         /* ignore */
       }
-      return 'MP4';
+      const ct = (group.primary.contentType ?? '').toLowerCase();
+      if (ct.includes('webm')) return 'WEBM';
+      if (ct.includes('matroska') || ct.includes('mkv')) return 'MKV';
+      if (ct.includes('quicktime')) return 'MOV';
+      if (ct.includes('mp4')) return 'MP4';
+      if (ct.includes('mpeg')) return 'MP3';
+      if (ct.includes('ogg')) return 'OGG';
+      if (ct.includes('aac')) return 'AAC';
+      if (ct.includes('flac')) return 'FLAC';
+      return 'Video';
     }
   }
 }
@@ -321,6 +337,41 @@ function depthGaugeHtml(group: MediaGroup, picked?: MediaOption): string {
   return `<span class="depth-gauge tier-${level}" aria-hidden="true" title="${esc(label)}">${bars}</span>`;
 }
 
+function isDownloadableGroup(group: MediaGroup): boolean {
+  return Boolean(group.supported && !group.drm && group.options.length > 0 && group.primary.kind !== 'blob');
+}
+
+function mseRecorderCardHtml(mse: MseCaptureStatus): string {
+  const rec = mse.recording;
+  const trackParts: string[] = [];
+  if (mse.videoBytes > 0) trackParts.push(`video ${formatBytes(mse.videoBytes)}`);
+  if (mse.audioBytes > 0) trackParts.push(`audio ${formatBytes(mse.audioBytes)}`);
+  const metaText =
+    mse.bytes > 0
+      ? [formatBytes(mse.bytes), trackParts.join(' + '), mse.hasInit ? 'init ready' : ''].filter(Boolean).join(' · ')
+      : rec
+        ? 'Waiting for media chunks — play or seek the video…'
+        : mse.hasInit
+          ? 'Init segment cached — click Record to capture stream'
+          : 'MediaSource stream active — click Record to capture';
+
+  const actionsHtml = rec
+    ? `<button type="button" class="btn danger sm" data-act="mse-stop">${icons.stop(12)}Stop</button>
+       ${mse.bytes > 0 ? `<button type="button" class="btn primary sm" data-act="mse-save">${icons.download(13)}Save (${esc(formatBytes(mse.bytes))})</button>` : ''}`
+    : `<button type="button" class="btn primary sm" data-act="mse-start">${icons.record(13)}${mse.bytes > 0 ? 'Resume' : 'Record'}</button>
+       ${mse.bytes > 0 ? `<button type="button" class="btn sm" data-act="mse-save">${icons.download(13)}Save (${esc(formatBytes(mse.bytes))})</button><button type="button" class="btn ghost sm" data-act="mse-clear">Clear</button>` : ''}`;
+
+  return `<section class="mse-card${rec ? ' is-recording' : ''}" aria-label="MSE Stream Recorder">
+    <div class="mse-head">
+      <span class="mse-dot${rec ? ' is-rec' : ''}" aria-hidden="true"></span>
+      <span class="mse-title">MSE Stream Recorder</span>
+      <span class="pill-type">BLOB</span>
+    </div>
+    <div class="mse-meta tnum">${esc(metaText)}</div>
+    <div class="mse-actions">${actionsHtml}</div>
+  </section>`;
+}
+
 function mediaCardHtml(group: MediaGroup): string {
   const picked = chosenOptionFor(group);
   const durBadge = group.isLive
@@ -339,7 +390,14 @@ function mediaCardHtml(group: MediaGroup): string {
   else if (group.host) trackBits.push(group.host);
   const detailText = trackBits.join(' · ');
 
-  const dlLabel = group.drm ? 'DRM' : picked?.role === 'subtitles' ? 'Save' : tr('download', 'Download');
+  const dlIcon = group.isLive ? icons.record(13) : icons.download(13);
+  const dlLabel = group.drm
+    ? 'DRM'
+    : group.isLive
+      ? 'Record'
+      : picked?.role === 'subtitles'
+        ? 'Save'
+        : tr('download', 'Download');
   const disableReason = group.drm
     ? 'Protected by DRM'
     : !group.supported
@@ -347,18 +405,43 @@ function mediaCardHtml(group: MediaGroup): string {
       : !group.options.length
         ? 'No downloadable options'
         : '';
-  const dlDisabled = disableReason ? ` disabled title="${esc(disableReason)}"` : '';
+  const dlDisabled = disableReason
+    ? ` disabled title="${esc(disableReason)}"`
+    : group.isLive
+      ? ` title="Record live stream in Prism Plus — click Pause/Stop to save"`
+      : '';
   const singleOption = group.options.length <= 1;
-  const trackBadge =
-    group.hasVideo && !group.hasAudio
+  const trackBadge = picked?.audioUrl
+    ? `<span class="pill-track is-muxed" title="Separate audio track automatically paired for muxing">Muxed</span>`
+    : group.hasVideo && !group.hasAudio
       ? `<span class="pill-track is-muted" title="No audio track">${mutedIcon(11)}<span>No audio</span></span>`
       : !group.hasVideo && group.hasAudio
         ? `<span class="pill-track" title="Audio track">${icons.audio(11)}<span>Audio</span></span>`
         : '';
   const notice = group.unsupportedReason || group.error;
+  const canBulk = bulkMode && isDownloadableGroup(group);
+  const isChecked = canBulk && selectedGroupIds.has(group.id);
+  const previewUrl =
+    previewGroupId === group.id &&
+    picked?.url &&
+    /^https?:/i.test(picked.url) &&
+    (group.bucket === 'direct' || group.bucket === 'audio')
+      ? picked.url
+      : undefined;
+  const previewHtml = previewUrl
+    ? `<div class="preview-box">
+        ${
+          group.bucket === 'audio' || picked?.role === 'audio'
+            ? `<audio class="preview-audio" controls preload="metadata" src="${esc(previewUrl)}"></audio>`
+            : `<video class="preview-player" controls muted playsinline preload="metadata" src="${esc(previewUrl)}"></video>`
+        }
+        <button type="button" class="btn ghost sm preview-close" data-act="close-preview" title="Close preview">Close preview</button>
+      </div>`
+    : '';
 
-  return `<article class="media${mediaRailClass(group)}" data-group="${esc(group.id)}">
+  return `<article class="media${mediaRailClass(group)}${isChecked ? ' is-selected' : ''}" data-group="${esc(group.id)}">
     <div class="media-top">
+      ${canBulk ? `<label class="bulk-check" title="Select for bulk download"><input type="checkbox" data-bulk-id="${esc(group.id)}" ${isChecked ? 'checked' : ''} /></label>` : ''}
       <div class="thumb">${thumbHtml}${durBadge}</div>
       <div class="media-info">
         <span class="name" title="${esc(group.title)}">${esc(group.title)}</span>
@@ -371,12 +454,13 @@ function mediaCardHtml(group: MediaGroup): string {
       </div>
     </div>
     ${notice ? `<div class="media-notice${group.error && !group.unsupportedReason ? ' is-error' : ''}">${icons.alert(12)}<span>${esc(notice)}</span></div>` : ''}
+    ${previewHtml}
     <div class="controls-row">
       ${depthGaugeHtml(group, picked)}
       <select class="variant tnum" data-group="${esc(group.id)}" aria-label="${esc(tr('quality', 'Quality'))}"${singleOption && group.options.length === 0 ? ' disabled' : ''}>
         ${group.options.length ? renderOptionsHtml(group, picked) : '<option>Default</option>'}
       </select>
-      <button type="button" class="btn primary sm dl-btn" data-act="media" data-group="${esc(group.id)}"${dlDisabled}>${icons.download(13)}${esc(dlLabel)}</button>
+      <button type="button" class="btn primary sm dl-btn" data-act="media" data-group="${esc(group.id)}"${dlDisabled}>${dlIcon}${esc(dlLabel)}</button>
       <button type="button" class="btn icon sm more-btn" data-act="menu" data-group="${esc(group.id)}" aria-haspopup="menu" aria-expanded="${openMenuGroupId === group.id ? 'true' : 'false'}" title="More actions" aria-label="More actions">${icons.more(14)}</button>
     </div>
   </article>`;
@@ -404,6 +488,9 @@ function renderShell(): void {
           <span class="section-host" id="section-host">${esc(host || '')}</span>
         </span>
         <div class="section-actions">
+          <button type="button" id="bulk-btn" class="btn icon sm tool-btn" data-act="toggle-bulk" title="Select multiple streams" aria-label="Select multiple streams" aria-pressed="false" hidden>
+            ${icons.checkSquare(14)}
+          </button>
           <button type="button" id="search-btn" class="btn icon sm tool-btn" data-act="toggle-search" title="Search media (/)" aria-label="Search media" aria-expanded="false">
             ${icons.search(14)}
           </button>
@@ -635,22 +722,74 @@ function renderSearchVisibility(itemCount: number): void {
   btn.setAttribute('aria-expanded', shown ? 'true' : 'false');
 }
 
+function syncMsePolling(): void {
+  const shouldPoll = Boolean(!IS_DEMO && state?.mseCapture?.recording);
+  if (shouldPoll && !msePollTimer) {
+    msePollTimer = setInterval(async () => {
+      if (!state || !state.mseCapture?.recording) {
+        syncMsePolling();
+        return;
+      }
+      const r = await sendInternal<{ ok: boolean; mseCapture?: MseCaptureStatus }>({
+        kind: 'mseControl',
+        tabId,
+        action: 'status',
+      });
+      if (r?.mseCapture && state) {
+        state.mseCapture = r.mseCapture;
+        renderMediaList();
+      }
+    }, 1200);
+  } else if (!shouldPoll && msePollTimer) {
+    clearInterval(msePollTimer);
+    msePollTimer = null;
+  }
+}
+
 function renderMediaList(): void {
   const slot = document.getElementById('media-list-slot');
   const countEl = document.getElementById('media-count');
   const clearBtn = document.getElementById('clear-btn') as HTMLButtonElement | null;
+  const bulkBtn = document.getElementById('bulk-btn') as HTMLButtonElement | null;
   if (!slot || !state) return;
 
-  const base = visibleGroups();
+  syncMsePolling();
+
+  const mse = state.mseCapture;
+  const showMseRecorder = Boolean(mse?.available);
+  const rawBase = visibleGroups();
+  // Hide redundant dead-end blob placeholder card when the interactive MSE Recorder card is active.
+  const base = showMseRecorder ? rawBase.filter((g) => g.primary.kind !== 'blob') : rawBase;
+
   renderSearchVisibility(base.length);
   const filtered = filterGroups(base, searchQuery, filters);
+  const mainGroups = filtered.filter((g) => !g.noisy);
+  const noisyGroups = filtered.filter((g) => g.noisy);
+  const downloadableMain = mainGroups.filter(isDownloadableGroup);
 
-  if (countEl) countEl.textContent = String(filtered.length);
-  if (clearBtn) clearBtn.disabled = base.length === 0;
+  const filteringActive = Boolean(searchQuery.trim()) || !filtersAreDefault();
+  const badgeAlignedCount = filteringActive
+    ? filtered.length
+    : mainGroups.filter((g) => g.supported).length || mainGroups.length;
+  if (countEl) countEl.textContent = String(badgeAlignedCount);
+  if (clearBtn) clearBtn.disabled = rawBase.length === 0;
 
-  // Close split menu if its group disappeared
+  if (downloadableMain.length < 2) {
+    bulkMode = false;
+    selectedGroupIds.clear();
+  }
+  if (bulkBtn) {
+    bulkBtn.hidden = downloadableMain.length < 2;
+    bulkBtn.classList.toggle('is-active', bulkMode);
+    bulkBtn.setAttribute('aria-pressed', bulkMode ? 'true' : 'false');
+  }
+
+  // Close split menu or preview if its group disappeared
   if (openMenuGroupId && !filtered.some((g) => g.id === openMenuGroupId)) {
     closeSplitMenu();
+  }
+  if (previewGroupId && !filtered.some((g) => g.id === previewGroupId)) {
+    previewGroupId = null;
   }
 
   if (isRestrictedUrl(state.tabUrl)) {
@@ -662,7 +801,7 @@ function renderMediaList(): void {
     return;
   }
 
-  if (state.siteExcluded && base.length === 0) {
+  if (state.siteExcluded && base.length === 0 && !showMseRecorder) {
     const host = hostOf(state.tabUrl);
     slot.innerHTML = `<div class="empty">
       <div class="empty-ic">${icons.ban(16)}</div>
@@ -675,17 +814,29 @@ function renderMediaList(): void {
     return;
   }
 
-  if (base.length === 0) {
+  if (base.length === 0 && !showMseRecorder) {
     const canDownloadPage =
       !state.siteExcluded &&
       /^https?:/i.test(state.tabUrl) &&
       state.connection.state === 'connected';
+    if (state.probing) {
+      slot.innerHTML = `<div class="empty is-probing">
+        <div class="empty-ic"><span class="probe-spin" aria-hidden="true"></span></div>
+        <b>Scanning page for streams…</b>
+        <p>Checking available qualities and sizes with Prism Plus.</p>
+        <div class="empty-actions">
+          ${canDownloadPage ? `<button type="button" class="btn primary sm" data-act="download-page">${icons.download(13)}Download page with Prism Plus</button>` : ''}
+          <button type="button" class="btn sm" data-act="rescan">${icons.refresh(13)}${esc(tr('rescan', 'Rescan page'))}</button>
+        </div>
+      </div>`;
+      return;
+    }
     slot.innerHTML = `<div class="empty">
       <div class="empty-ic">${icons.film(16)}</div>
       <b>${esc(tr('noMedia', 'No media detected yet'))}</b>
       <p>Play a video or audio stream on the page, or run a scan.</p>
       <div class="empty-actions">
-        ${canDownloadPage ? `<button type="button" class="btn primary sm" data-act="download-page">${icons.download(13)}Download page with Prism</button>` : ''}
+        ${canDownloadPage ? `<button type="button" class="btn primary sm" data-act="download-page">${icons.download(13)}Download page with Prism Plus</button>` : ''}
         ${state.extensiveDetection ? '' : `<button type="button" class="btn ${canDownloadPage ? '' : 'primary '}sm" data-act="enable-extensive">${icons.zap(13)}Enable Extensive detection</button>`}
         <button type="button" class="btn sm" data-act="rescan">${icons.refresh(13)}${esc(tr('rescan', 'Rescan page'))}</button>
         ${state.hiddenIds.length ? `<button type="button" class="btn ghost sm" data-act="unhide-all">Show ${state.hiddenIds.length} hidden</button>` : ''}
@@ -694,7 +845,7 @@ function renderMediaList(): void {
     return;
   }
 
-  if (filtered.length === 0) {
+  if (filtered.length === 0 && !showMseRecorder) {
     slot.innerHTML = `<div class="empty">
       <div class="empty-ic">${icons.search(16)}</div>
       <b>No matching media</b>
@@ -706,8 +857,26 @@ function renderMediaList(): void {
     return;
   }
 
-  const mainGroups = filtered.filter((g) => !g.noisy);
-  const noisyGroups = filtered.filter((g) => g.noisy);
+  const probeHtml = state.probing
+    ? `<div class="probe-bar" role="status"><span class="probe-spin" aria-hidden="true"></span><span>Checking page for higher qualities and exact sizes…</span></div>`
+    : '';
+
+  const mseHtml = showMseRecorder && mse ? mseRecorderCardHtml(mse) : '';
+
+  const activeSelectedCount = downloadableMain.filter((g) => selectedGroupIds.has(g.id)).length;
+  const allSelected = downloadableMain.length > 0 && activeSelectedCount === downloadableMain.length;
+  const bulkBarHtml = bulkMode
+    ? `<div class="bulk-bar">
+        <label class="bulk-all">
+          <input type="checkbox" id="bulk-select-all" ${allSelected ? 'checked' : ''} />
+          <span class="tnum">${activeSelectedCount} of ${downloadableMain.length} selected</span>
+        </label>
+        <div class="bulk-actions">
+          <button type="button" class="btn primary sm" data-act="download-bulk"${activeSelectedCount ? '' : ' disabled'}>${icons.download(13)}Download (${activeSelectedCount})</button>
+          <button type="button" class="btn ghost sm" data-act="toggle-bulk">Done</button>
+        </div>
+      </div>`
+    : '';
 
   const noiseHtml = noisyGroups.length
     ? `<details class="noise-group" id="noise-group"${noiseOpen ? ' open' : ''}>
@@ -716,7 +885,7 @@ function renderMediaList(): void {
       </details>`
     : '';
 
-  slot.innerHTML = `<div class="list" id="media">${mainGroups.map(mediaCardHtml).join('')}${noiseHtml}</div>`;
+  slot.innerHTML = `${probeHtml}${bulkBarHtml}<div class="list" id="media">${mseHtml}${mainGroups.map(mediaCardHtml).join('')}${noiseHtml}</div>`;
 
   const detailsEl = document.getElementById('noise-group') as HTMLDetailsElement | null;
   if (detailsEl) {
@@ -755,8 +924,17 @@ function openSplitMenu(groupId: string, anchor: HTMLElement): void {
   const canDirectFallback =
     !group.primary.youtube &&
     (group.bucket === 'direct' || picked?.role === 'audio' || picked?.role === 'subtitles');
+  const canPreview =
+    !group.drm &&
+    !group.primary.youtube &&
+    (group.bucket === 'direct' || group.bucket === 'audio') &&
+    Boolean(picked?.url && /^https?:/i.test(picked.url));
 
   const items: string[] = [];
+  if (canPreview) {
+    const isOpen = previewGroupId === group.id;
+    items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="preview" data-group="${esc(group.id)}">${icons.play(14)}<span>${isOpen ? 'Close preview' : 'Preview stream'}</span></button>`);
+  }
   if (canAudioOnly) {
     items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="audio" data-group="${esc(group.id)}">${icons.audio(14)}<span>Download audio only</span></button>`);
   }
@@ -765,7 +943,7 @@ function openSplitMenu(groupId: string, anchor: HTMLElement): void {
   }
   items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="copy" data-group="${esc(group.id)}">${icons.copy(14)}<span>Copy URL</span></button>`);
   if (/^https?:/i.test(group.pageUrl)) {
-    items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="open-in-prism" data-group="${esc(group.id)}">${icons.external(14)}<span>Open in Prism (yt-dlp)</span></button>`);
+    items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="open-in-prism" data-group="${esc(group.id)}">${icons.external(14)}<span>Open in Prism Plus (yt-dlp)</span></button>`);
   }
   if (canDirectFallback) {
     items.push(`<button type="button" class="menu-item" role="menuitem" data-menu-act="direct" data-group="${esc(group.id)}">${icons.download(14)}<span>Direct browser download</span></button>`);
@@ -818,6 +996,8 @@ function follow(): void {
     state.tabUrl = s.tabUrl;
     state.pageTitle = s.pageTitle;
     state.siteExcluded = s.siteExcluded;
+    state.probing = s.probing;
+    state.mseCapture = s.mseCapture;
     state.connection = s.connection;
     state.appVersion = s.appVersion;
     // Update only dynamic slots so #search-input focus and cursor never break.
@@ -911,6 +1091,23 @@ async function act(el: HTMLElement): Promise<void> {
   if (!state) return;
   const a = el.dataset.act;
 
+  if (a === 'toggle-bulk') {
+    bulkMode = !bulkMode;
+    selectedGroupIds.clear();
+    if (bulkMode) {
+      const filtered = filterGroups(visibleGroups(), searchQuery, filters).filter((g) => !g.noisy && isDownloadableGroup(g));
+      for (const g of filtered) selectedGroupIds.add(g.id);
+    }
+    renderMediaList();
+    return;
+  }
+
+  if (a === 'close-preview') {
+    previewGroupId = null;
+    renderMediaList();
+    return;
+  }
+
   if (a === 'toggle-search') {
     searchOpen = !searchOpen;
     if (!searchOpen) {
@@ -978,6 +1175,87 @@ async function act(el: HTMLElement): Promise<void> {
           break;
         }
         r = await dispatchGroupDownload(group, option);
+        break;
+      }
+      case 'download-bulk': {
+        const items = filterGroups(visibleGroups(), searchQuery, filters)
+          .filter((g) => !g.noisy && selectedGroupIds.has(g.id) && isDownloadableGroup(g))
+          .map((group) => ({ group, option: chosenOptionFor(group)! }))
+          .filter((x) => Boolean(x.option));
+        if (!items.length) {
+          r = { ok: false, error: 'No streams selected' };
+          break;
+        }
+        if (IS_DEMO) {
+          r = { ok: true, count: items.length };
+        } else {
+          r = await sendInternal<ActionResult>({
+            kind: 'downloadGroupsBulk',
+            tabId,
+            tabUrl: state.tabUrl,
+            items,
+          });
+        }
+        if (r?.ok) {
+          bulkMode = false;
+          selectedGroupIds.clear();
+          renderMediaList();
+          toast(`Sent ${r.count ?? items.length} streams to Prism Plus`);
+        }
+        break;
+      }
+      case 'mse-start':
+      case 'mse-stop':
+      case 'mse-save':
+      case 'mse-clear': {
+        const action = a.replace('mse-', '') as 'start' | 'stop' | 'save' | 'clear';
+        if (IS_DEMO) {
+          const cur: MseCaptureStatus = state.mseCapture ?? {
+            available: true,
+            recording: false,
+            bytes: 0,
+            videoBytes: 0,
+            audioBytes: 0,
+            chunks: 0,
+            mimes: ['video/mp4', 'audio/mp4'],
+            hasInit: true,
+          };
+          if (action === 'start') {
+            state.mseCapture = { ...cur, recording: true, bytes: cur.bytes || 14_800_000, videoBytes: cur.videoBytes || 12_400_000, audioBytes: cur.audioBytes || 2_400_000, chunks: cur.chunks || 42 };
+            toast('Recording MSE stream');
+          } else if (action === 'stop') {
+            state.mseCapture = { ...cur, recording: false };
+            toast('Stopped MSE recording');
+          } else if (action === 'save') {
+            toast('Saved recorded MSE stream');
+          } else if (action === 'clear') {
+            state.mseCapture = { ...cur, recording: false, bytes: 0, videoBytes: 0, audioBytes: 0, chunks: 0 };
+            toast('Cleared MSE buffer');
+          }
+          renderMediaList();
+          r = { ok: true };
+        } else {
+          const res = await sendInternal<ActionResult & { mseCapture?: MseCaptureStatus }>({
+            kind: 'mseControl',
+            tabId,
+            action,
+            title: state.pageTitle,
+          });
+          if (res?.mseCapture) state.mseCapture = res.mseCapture;
+          renderMediaList();
+          r = res;
+          if (res?.ok) {
+            const label =
+              action === 'start'
+                ? 'Recording MSE stream'
+                : action === 'stop'
+                  ? 'Stopped MSE recording'
+                  : action === 'save'
+                    ? 'Saved recorded MSE stream'
+                    : 'Cleared MSE buffer';
+            toast(label);
+          }
+        }
         break;
       }
       case 'download-page': {
@@ -1079,9 +1357,9 @@ async function act(el: HTMLElement): Promise<void> {
         if (r?.ok) {
           toast(
             r.count === 1
-              ? tr('sentOne', 'Sent 1 item to Prism')
+              ? tr('sentOne', 'Sent 1 item to Prism Plus')
               : r.count
-                ? tr('sentMany', `Sent ${r.count} items to Prism`, String(r.count))
+                ? tr('sentMany', `Sent ${r.count} items to Prism Plus`, String(r.count))
                 : tr('nothingFound', 'Nothing found on this page'),
           );
         }
@@ -1090,7 +1368,7 @@ async function act(el: HTMLElement): Promise<void> {
       case 'open':
       case 'launch': {
         if (IS_DEMO) {
-          state.connection = { state: 'connected', appVersion: '1.4.3' };
+          state.connection = { state: 'connected', appVersion: '1.4.4' };
           renderHeader();
           renderAlert();
           r = { ok: true };
@@ -1111,7 +1389,7 @@ async function act(el: HTMLElement): Promise<void> {
       }
     }
     if (r && !r.ok) toast(r.error ?? tr('somethingWentWrong', 'Something went wrong'), { bad: true });
-    else if (!r) toast(tr('extensionRestarting', 'Prism extension is restarting — try again'), { bad: true });
+    else if (!r) toast(tr('extensionRestarting', 'Prism Plus extension is restarting — try again'), { bad: true });
   } finally {
     busy = false;
     if (el instanceof HTMLButtonElement) el.disabled = false;
@@ -1130,6 +1408,11 @@ async function handleMenuAction(item: HTMLElement): Promise<void> {
   const picked = chosenOptionFor(group);
 
   switch (actName) {
+    case 'preview': {
+      previewGroupId = previewGroupId === group.id ? null : group.id;
+      renderMediaList();
+      break;
+    }
     case 'audio': {
       const audioOpt = group.options.find((o) => o.role === 'audio') ?? picked;
       if (audioOpt) {
@@ -1237,6 +1520,26 @@ app.addEventListener('click', (e) => {
 app.addEventListener('change', async (e) => {
   const target = e.target as HTMLElement;
 
+  if (target instanceof HTMLInputElement && target.dataset.bulkId) {
+    const id = target.dataset.bulkId;
+    if (target.checked) selectedGroupIds.add(id);
+    else selectedGroupIds.delete(id);
+    renderMediaList();
+    return;
+  }
+
+  if (target instanceof HTMLInputElement && target.id === 'bulk-select-all') {
+    const downloadable = filterGroups(visibleGroups(), searchQuery, filters).filter(
+      (g) => !g.noisy && isDownloadableGroup(g),
+    );
+    selectedGroupIds.clear();
+    if (target.checked) {
+      for (const g of downloadable) selectedGroupIds.add(g.id);
+    }
+    renderMediaList();
+    return;
+  }
+
   if (target instanceof HTMLSelectElement && target.dataset.group) {
     chosen.set(target.dataset.group, target.value);
     renderMediaList();
@@ -1269,6 +1572,17 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (openMenuGroupId) {
       closeSplitMenu();
+      return;
+    }
+    if (previewGroupId) {
+      previewGroupId = null;
+      renderMediaList();
+      return;
+    }
+    if (bulkMode) {
+      bulkMode = false;
+      selectedGroupIds.clear();
+      renderMediaList();
       return;
     }
     if (searchOpen && !searchQuery) {
@@ -1423,7 +1737,22 @@ function buildDemoState(): PopupGroupsState {
   ];
 
   const combined = [...groupDetections([ytDemoDetection]), ...groupDetections(otherDemoDetections)];
-  const offlineDemo = new URLSearchParams(location.search).get('offline') === '1';
+  const params = new URLSearchParams(location.search);
+  const offlineDemo = params.get('offline') === '1';
+  const probingDemo = params.get('probing') === '1';
+  const mseDemo = params.get('mse') === '1';
+  const liveDemo = params.get('live') === '1';
+  if (liveDemo && combined[1]) {
+    combined[1].isLive = true;
+    combined[1].duration = undefined;
+  }
+  if (params.get('bulk') === '1') {
+    bulkMode = true;
+    for (const g of combined) {
+      if (!g.noisy && isDownloadableGroup(g)) selectedGroupIds.add(g.id);
+    }
+  }
+  base.appVersion = '1.4.4';
 
   return {
     groups: combined,
@@ -1432,13 +1761,28 @@ function buildDemoState(): PopupGroupsState {
     tabUrl: 'https://www.youtube.com/watch?v=uxpDa-c-4Mc',
     pageTitle: 'Charge — Blender Open Movie (4K)',
     siteExcluded: false,
-    extensiveDetection: false,
-    compactPopup: new URLSearchParams(location.search).get('compact') === '1',
+    extensiveDetection: mseDemo,
+    compactPopup: params.get('compact') === '1',
+    probing: probingDemo,
+    ...(mseDemo
+      ? {
+          mseCapture: {
+            available: true,
+            recording: true,
+            bytes: 18_600_000,
+            videoBytes: 15_900_000,
+            audioBytes: 2_700_000,
+            chunks: 54,
+            mimes: ['video/mp4; codecs="avc1.640028"', 'audio/mp4; codecs="mp4a.40.2"'],
+            hasInit: true,
+          },
+        }
+      : {}),
     state: base,
     connection: offlineDemo
       ? { state: 'app_down', error: 'Native host unreachable' }
-      : { state: 'connected', appVersion: '1.4.3' },
-    appVersion: '1.4.3',
+      : { state: 'connected', appVersion: '1.4.4' },
+    appVersion: '1.4.4',
   };
 }
 

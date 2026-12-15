@@ -37,8 +37,13 @@ const FORWARDED_HEADERS: readonly [string, string][] = [
   ['upgrade-insecure-requests', 'Upgrade-Insecure-Requests'],
 ];
 
-const TTL_MS = 60_000;
-const MAX_BY_URL = 400;
+const CUSTOM_HEADER_ALLOW_RE = /^(?:x-[a-z0-9-]+|client-id|api-key|token)$/i;
+const CUSTOM_HEADER_DENY_RE = /^(?:x-chrome-|x-client-data|x-browser-|x-devtools-)/i;
+const MAX_CUSTOM_HEADERS = 12;
+const MAX_HEADER_VALUE_LEN = 2048;
+
+const TTL_MS = 5 * 60_000;
+const MAX_BY_URL = 600;
 
 const byId = new Map<string, RequestInfo>();
 const byUrl = new Map<string, RequestInfo>();
@@ -75,6 +80,16 @@ export function initRequestTracking(): void {
       for (const [lower, canonical] of FORWARDED_HEADERS) {
         const val = header(d.requestHeaders, lower);
         if (val) extraHeaders[canonical] = val;
+      }
+      let customCount = 0;
+      for (const h of d.requestHeaders ?? []) {
+        if (customCount >= MAX_CUSTOM_HEADERS) break;
+        const name = h.name?.trim();
+        const val = h.value;
+        if (!name || !val || val.length > MAX_HEADER_VALUE_LEN) continue;
+        if (!CUSTOM_HEADER_ALLOW_RE.test(name) || CUSTOM_HEADER_DENY_RE.test(name)) continue;
+        extraHeaders[name] = val;
+        customCount++;
       }
       const info: RequestInfo = {
         requestId: d.requestId,

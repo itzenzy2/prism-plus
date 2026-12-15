@@ -119,6 +119,7 @@ body {
 
 textarea,
 input[type="number"],
+input[type="text"],
 select {
   width: 100%;
   font: 12.5px/1.55 var(--font-mono);
@@ -133,8 +134,47 @@ select {
 
 textarea:hover,
 input[type="number"]:hover,
+input[type="text"]:hover,
 select:hover {
   border-color: var(--primary-border);
+}
+
+.template-input {
+  max-width: 420px;
+  height: 34px;
+  padding: 0 11px;
+}
+
+.token-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.token-chip {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font: 600 11.5px/1 var(--font-mono);
+  cursor: pointer;
+  transition: border-color 120ms var(--ease), color 120ms var(--ease), background 120ms var(--ease);
+}
+
+.token-chip:hover {
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.template-preview {
+  margin-top: 8px;
+  font: 500 12px/1.4 var(--font-mono);
+  color: var(--text-2);
+  word-break: break-all;
 }
 
 select,

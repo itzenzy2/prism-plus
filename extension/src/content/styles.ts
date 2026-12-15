@@ -135,7 +135,9 @@ export const VIDEO_BUTTON_CSS = `
   color: inherit; font: inherit; text-align: left; cursor: pointer;
   transition: background .12s ease, color .12s ease;
 }
-.item:hover { background: var(--p-hover); }
+.item:hover:not(:disabled) { background: var(--p-hover); }
+.item:disabled { opacity: .55; cursor: not-allowed; }
+.item:disabled .go { display: none; }
 .item:focus-visible { background: var(--p-hover); outline: 2px solid var(--p-focus); outline-offset: -2px; }
 .item .ic { flex: none; display: inline-flex; color: var(--p-muted); transition: color .12s ease; }
 .item:hover .ic, .item:focus-visible .ic { color: var(--p-accent); }

@@ -10,17 +10,21 @@ import {
   type MediaOption,
   type ProbedVideoFormat,
   canonicalYouTubeUrl,
+  extensionOf,
+  hostOf,
   looseUrlKey,
   youtubeQualityLadder,
   youtubeVideoId,
 } from '../shared/moss';
 import type { DownloadRequest, VideoFormat, VideoRequest, VideoStream } from '../shared/protocol';
 import { isExcluded, isVideoSite, locksAccount } from '../shared/rules';
+import { DEFAULT_FILENAME_TEMPLATE, applyFilenameTemplate } from '../shared/settings';
 import { variantOptions } from '../shared/variants';
 import { actionTimeout, cookieHeaderFor, tabInfo, userAgent } from './context';
 import { native } from './native';
 import {
   getTabDetected,
+  getTabEmbedUrls,
   getTabMedia,
   refreshTabYouTube,
   setTabYouTubeProbedFormats,
@@ -59,12 +63,31 @@ const YT_PROBE_MAX_ENTRIES = 16;
 interface CachedYouTubeProbe {
   at: number;
   title?: string;
+  thumbnail?: string;
+  duration?: number;
   formats: ProbedVideoFormat[];
   options: VideoOption[];
 }
 
 const ytProbeCache = new Map<string, CachedYouTubeProbe>();
 const ytProbeInFlight = new Map<string, Promise<CachedYouTubeProbe | null>>();
+
+/** Returns true if a native `probeVideo` request is currently in flight for `tabUrl` or any embedded frame on `tabId`. */
+export function isTabProbing(tabId: number, tabUrl?: string): boolean {
+  if (tabUrl && /^https?:/i.test(tabUrl)) {
+    const ytId = youtubeVideoId(tabUrl);
+    const canonical = ytId ? (canonicalYouTubeUrl(tabUrl) ?? tabUrl) : tabUrl.split('#')[0]!;
+    if (ytProbeInFlight.has(canonical)) return true;
+  }
+  if (tabId >= 0) {
+    for (const embedUrl of getTabEmbedUrls(tabId)) {
+      const ytId = youtubeVideoId(embedUrl);
+      const canonical = ytId ? (canonicalYouTubeUrl(embedUrl) ?? embedUrl) : embedUrl.split('#')[0]!;
+      if (ytProbeInFlight.has(canonical)) return true;
+    }
+  }
+  return false;
+}
 
 function parseHumanBytes(text?: string): number | undefined {
   if (!text) return undefined;
@@ -159,7 +182,11 @@ export async function warmSiteVideoProbe(
       if (ytId) {
         void setTabYouTubeProbedFormats(tab.id, ytId, hit.formats, hit.title);
       } else if (typeof upsertProbedSiteDetection === 'function') {
-        void upsertProbedSiteDetection(tab.id, canonical, hit.formats, { title: hit.title });
+        void upsertProbedSiteDetection(tab.id, canonical, hit.formats, {
+          title: hit.title,
+          thumbnail: hit.thumbnail,
+          duration: hit.duration,
+        });
       }
     }
     return hit;
@@ -191,6 +218,8 @@ export async function warmSiteVideoProbe(
         const entry: CachedYouTubeProbe = {
           at: Date.now(),
           ...(reply.title ? { title: reply.title } : {}),
+          ...(reply.thumbnail ? { thumbnail: reply.thumbnail } : {}),
+          ...(reply.duration ? { duration: reply.duration } : {}),
           formats,
           options,
         };
@@ -212,6 +241,9 @@ export async function warmSiteVideoProbe(
         return null;
       } finally {
         ytProbeInFlight.delete(canonical);
+        if (tab?.id !== undefined && tab.id >= 0) {
+          api.runtime?.sendMessage?.({ kind: 'mediaChanged', tabId: tab.id })?.catch?.(() => {});
+        }
       }
     })();
     ytProbeInFlight.set(canonical, inFlight);
@@ -227,7 +259,7 @@ export async function warmYouTubeProbe(
   return warmSiteVideoProbe(pageUrl, tab);
 }
 
-/** Clears cached YouTube probe results (used by tests or tab clears). */
+/** Clears cached video probe results (used by tests or tab clears). */
 export function clearYouTubeProbeCache(pageUrl?: string): void {
   if (!pageUrl) {
     ytProbeCache.clear();
@@ -235,6 +267,7 @@ export function clearYouTubeProbeCache(pageUrl?: string): void {
   }
   const canonical = canonicalYouTubeUrl(pageUrl);
   if (canonical) ytProbeCache.delete(canonical);
+  ytProbeCache.delete(pageUrl.split('#')[0]!);
 }
 
 function isOfflineError(err: unknown): boolean {
@@ -577,7 +610,11 @@ export async function videoOptions(
     const warmSite = getFreshYouTubeProbe(cacheKey);
     if (warmSite?.options.length) {
       if (tab?.id !== undefined && tab.id >= 0 && typeof upsertProbedSiteDetection === 'function') {
-        void upsertProbedSiteDetection(tab.id, cacheKey, warmSite.formats, { title: warmSite.title });
+        void upsertProbedSiteDetection(tab.id, cacheKey, warmSite.formats, {
+          title: warmSite.title,
+          thumbnail: warmSite.thumbnail,
+          duration: warmSite.duration,
+        });
       }
       return { source: 'probe', pageUrl, ...(warmSite.title ? { title: warmSite.title } : {}), options: warmSite.options };
     }
@@ -599,6 +636,8 @@ export async function videoOptions(
         setCachedYouTubeProbe(cacheKey, {
           at: Date.now(),
           ...(reply.title ? { title: reply.title } : {}),
+          ...(reply.thumbnail ? { thumbnail: reply.thumbnail } : {}),
+          ...(reply.duration ? { duration: reply.duration } : {}),
           formats,
           options,
         });
@@ -730,6 +769,18 @@ export async function downloadGroupOption(
     throw new Error(t('videoSiteExcluded'));
   }
 
+  const template = (st.settings.filenameTemplate ?? DEFAULT_FILENAME_TEMPLATE).trim();
+  const resolveCustomFilename = (qualityStr: string | undefined, extStr: string): string | undefined => {
+    if (!template || template === DEFAULT_FILENAME_TEMPLATE) return undefined;
+    const rendered = applyFilenameTemplate(template, {
+      title,
+      quality: qualityStr,
+      host: group.host || hostOf(pageUrl),
+      ext: extStr,
+    });
+    return rendered || undefined;
+  };
+
   // 1) YouTube & any Prism `probeVideo`-resolved site formats (Vimeo, TikTok, X, Reddit, Dailymotion, etc.)
   if (group.primary.youtube || (group.primary.probedFormats?.length && option.formatId)) {
     const rawTarget = group.primary.youtube
@@ -742,10 +793,14 @@ export async function downloadGroupOption(
     const formatLabel = audioOnly
       ? (option.label ?? (formatId === 'a-mp3' ? 'Audio · MP3' : 'Audio · M4A'))
       : (option.label ?? (option.height ? `${option.height}p` : 'Best'));
+    const qualityStr = audioOnly ? 'audio' : (option.height ? `${option.height}p` : option.label);
+    const extStr = audioOnly ? (formatId === 'a-mp3' ? 'mp3' : 'm4a') : 'mp4';
+    const filename = resolveCustomFilename(qualityStr, extStr);
     const msg: VideoRequest = {
       type: 'video',
       pageUrl: rawTarget,
       title,
+      ...(filename ? { filename } : {}),
       formatId,
       formatLabel,
       streams: [],
@@ -763,7 +818,7 @@ export async function downloadGroupOption(
 
   // Reject unsupported placeholders (e.g. `blob:prism-mse:...`).
   if (!group.supported || group.primary.kind === 'blob' || (option.url ?? '').startsWith('blob:')) {
-    throw new Error(group.unsupportedReason || 'This stream cannot be downloaded directly; use Download page with Prism.');
+    throw new Error(group.unsupportedReason || 'This stream cannot be downloaded directly; use MSE Recorder or Download page with Prism Plus.');
   }
 
   // 2) Subtitles
@@ -798,53 +853,44 @@ export async function downloadGroupOption(
     return;
   }
 
-  // 3) HLS / DASH / Direct / Audio
+  // 3) HLS / DASH / Direct / Paired / Audio / Live
   const audioOnly = overrides?.audioOnly ?? option.role === 'audio';
-  // Explicit "Download audio only" on a muxed video stream (no standalone audio track): delegate to Prism's yt-dlp audio extractor.
-  if (overrides?.audioOnly && option.role !== 'audio' && /^https?:/i.test(pageUrl)) {
-    const msg: VideoRequest = {
-      type: 'video',
-      pageUrl,
-      title,
-      formatId: 'a-m4a',
-      formatLabel: 'Audio · M4A',
-      streams: [],
-      cookies: await cookieHeaderFor(pageUrl, incognito),
-      userAgent: userAgent(),
-      incognito,
-      audioOnly: true,
-    };
-    const reply = await native.request(msg, { timeoutMs: actionTimeout() });
-    if (reply.accepted === false) throw new Error(t('videoDeclined'));
-    return;
-  }
   const kind: VideoStream['kind'] =
     group.bucket === 'hls' ? 'hls' : group.bucket === 'dash' ? 'dash' : 'direct';
   const hasSeparateHlsAudio = group.bucket === 'hls' && Boolean(group.primary.hls?.audio.length);
   const streamUrl =
     kind === 'dash'
       ? group.primary.url
-      : hasSeparateHlsAudio && option.role === 'video'
+      : kind === 'hls' && hasSeparateHlsAudio && option.role === 'video'
         ? group.primary.url
-        : option.url || group.primary.url;
+        : audioOnly && option.audioUrl && option.role !== 'audio'
+          ? option.audioUrl
+          : option.url || group.primary.url;
 
-  const quality = option.height ? `${option.height}p` : option.label;
+  const quality = option.height && !audioOnly ? `${option.height}p` : option.label;
   let variantIndex: number | undefined;
-  if (kind === 'dash') {
-    if (option.variantIndex !== undefined) {
-      variantIndex = option.variantIndex;
-    } else if (option.repId && group.primary.dash?.video.length) {
-      const rep = group.primary.dash.video.find((r) => r.id === option.repId);
-      if (rep?.rawIndex !== undefined) variantIndex = rep.rawIndex;
-    }
-  } else if (hasSeparateHlsAudio && option.role === 'video') {
-    if (option.variantIndex !== undefined) {
-      variantIndex = option.variantIndex;
-    } else if (option.url && group.primary.hls?.variants.length) {
-      const v = group.primary.hls.variants.find((x) => x.url === option.url);
-      if (v?.rawIndex !== undefined) variantIndex = v.rawIndex;
+  if (!audioOnly) {
+    if (kind === 'dash') {
+      if (option.variantIndex !== undefined) {
+        variantIndex = option.variantIndex;
+      } else if (option.repId && group.primary.dash?.video.length) {
+        const rep = group.primary.dash.video.find((r) => r.id === option.repId);
+        if (rep?.rawIndex !== undefined) variantIndex = rep.rawIndex;
+      }
+    } else if (hasSeparateHlsAudio && option.role === 'video') {
+      if (option.variantIndex !== undefined) {
+        variantIndex = option.variantIndex;
+      } else if (option.url && group.primary.hls?.variants.length) {
+        const v = group.primary.hls.variants.find((x) => x.url === option.url);
+        if (v?.rawIndex !== undefined) variantIndex = v.rawIndex;
+      }
     }
   }
+
+  const pairedAudioUrl =
+    kind === 'direct' && !audioOnly && option.audioUrl && option.audioUrl !== streamUrl
+      ? option.audioUrl
+      : undefined;
 
   const stream: VideoStream = {
     url: streamUrl,
@@ -854,32 +900,81 @@ export async function downloadGroupOption(
     ...(quality ? { quality } : {}),
     ...(group.primary.headers ? { headers: group.primary.headers } : {}),
     ...(variantIndex !== undefined ? { variantIndex } : {}),
+    ...(pairedAudioUrl ? { audioUrl: pairedAudioUrl } : {}),
+    ...(audioOnly ? { role: 'audio' as const } : {}),
+    ...(group.isLive ? { isLive: true } : {}),
   };
+
+  const streams: VideoStream[] = [stream];
+  if (pairedAudioUrl) {
+    streams.push({
+      url: pairedAudioUrl,
+      kind: 'direct',
+      role: 'audio',
+      ...(group.primary.headers ? { headers: group.primary.headers } : {}),
+    });
+  }
 
   if (overrides?.directFallback && kind === 'direct') {
     await api.downloads.download({ url: stream.url });
     return;
   }
 
+  const rawUrlExt = extensionOf(streamUrl);
+  const containerExt = rawUrlExt && rawUrlExt !== 'm3u8' && rawUrlExt !== 'mpd' ? rawUrlExt : undefined;
+  const guessedExt = audioOnly
+    ? (containerExt === 'mp3' || containerExt === 'm4a' || containerExt === 'ogg' || containerExt === 'opus' || containerExt === 'webm'
+        ? containerExt
+        : 'm4a')
+    : (containerExt || (group.primary.contentType?.includes('webm') ? 'webm' : 'mp4'));
+  const filename = resolveCustomFilename(audioOnly ? 'audio' : quality, guessedExt);
+
   const msg: VideoRequest = {
     type: 'video',
     pageUrl,
     title,
-    streams: [stream],
+    ...(filename ? { filename } : {}),
+    streams,
     cookies: await cookieHeaderFor(stream.url, incognito),
     userAgent: userAgent(),
     incognito,
+    ...(pageUrl && /^https?:/i.test(pageUrl) ? { referrer: pageUrl } : {}),
+    ...(group.primary.headers ? { headers: group.primary.headers } : {}),
+    ...(audioOnly ? { audioOnly: true } : {}),
+    ...(!audioOnly && option.height && variantIndex === undefined ? { maxHeight: option.height } : {}),
+    ...(group.isLive ? { isLive: true } : {}),
   };
   try {
     const reply = await native.request(msg, { timeoutMs: actionTimeout() });
     if (reply.accepted === false) throw new Error(t('videoDeclined'));
   } catch (err) {
-    if (kind === 'direct' && isOfflineError(err)) {
+    if (kind === 'direct' && !pairedAudioUrl && !audioOnly && isOfflineError(err)) {
       await api.downloads.download({ url: stream.url });
       return;
     }
     throw err;
   }
+}
+
+/** Dispatches multiple selected media groups to Prism Plus sequentially so none collide. */
+export async function downloadGroupsBulk(
+  tabId: number,
+  tabUrl: string | undefined,
+  items: Array<{ group: MediaGroup; option: MediaOption }>,
+): Promise<{ ok: boolean; count: number; failed: number; error?: string }> {
+  let count = 0;
+  let failed = 0;
+  let lastError: string | undefined;
+  for (const item of items) {
+    try {
+      await downloadGroupOption(tabId, tabUrl, item.option, item.group);
+      count++;
+    } catch (err) {
+      failed++;
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return { ok: count > 0, count, failed, ...(lastError && count === 0 ? { error: lastError } : {}) };
 }
 
 /** Sends any page URL directly to Prism Plus's yt-dlp VideoWindow (restores Moss nativePageDownload). */

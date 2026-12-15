@@ -117,6 +117,7 @@ export interface DashInfo {
   duration?: number;
   drm?: boolean;
   drmReason?: string;
+  multiPeriod?: boolean;
   unsupported?: string;
 }
 
@@ -239,6 +240,8 @@ export interface MediaOption {
   size?: number;
   estimatedSize?: boolean;
   url?: string;
+  /** Optional paired audio URL for split video+audio progressive/M4S streams (e.g. Reddit/Vimeo/Bilibili). */
+  audioUrl?: string;
   repId?: string;
   /** Raw 0-based manifest index matching Rust `VariantSelection::Index`. */
   variantIndex?: number;
@@ -295,6 +298,17 @@ export interface PageEvent {
   loop?: boolean;
   autoplay?: boolean;
   frameUrl?: string;
+  /** Live MSE recorder state emitted by MAIN-world hooks. */
+  mseStatus?: {
+    available: boolean;
+    recording: boolean;
+    bytes: number;
+    videoBytes: number;
+    audioBytes: number;
+    chunks: number;
+    mimes: string[];
+    hasInit: boolean;
+  };
 }
 
 export interface PageMeta {

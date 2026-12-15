@@ -17,20 +17,24 @@ import { VIDEO_BUTTON_CSS } from './styles';
 
 const MIN_W = 200;
 const MIN_H = 120;
+const MIN_AUDIO_W = 140;
+const MIN_AUDIO_H = 24;
 const HIDE_DELAY = 900;
 const IS_YOUTUBE = /(^|\.)youtube(-nocookie)?\.com$/.test(location.hostname);
+const pageOf = (url: string) => url.split('#')[0]!;
 
 function esc(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 }
 
 /** The element whose box the pill attaches to (YouTube: the player, not the raw <video>). */
-function targetOf(v: HTMLVideoElement): Element | null {
+function targetOf(m: HTMLMediaElement): Element | null {
   if (IS_YOUTUBE) {
+    if (!(m instanceof HTMLVideoElement)) return null;
     // Only the main/Shorts players — not the muted hover previews on feeds.
-    return v.closest('#movie_player, #shorts-player, ytd-reel-video-renderer .html5-video-player') ?? null;
+    return m.closest('#movie_player, #shorts-player, ytd-reel-video-renderer .html5-video-player') ?? null;
   }
-  return v;
+  return m;
 }
 
 function formatOptionDetail(o: VideoOption): string {
@@ -54,14 +58,19 @@ function formatOptionDetail(o: VideoOption): string {
   return base;
 }
 
-function isYouTubeAdShowing(v: HTMLVideoElement): boolean {
+function isYouTubeAdShowing(v: HTMLMediaElement): boolean {
   if (!IS_YOUTUBE) return false;
   const player = v.closest('#movie_player');
   return Boolean(player?.classList.contains('ad-showing') || player?.classList.contains('ad-interrupting'));
 }
 
-function eligible(v: HTMLVideoElement, r: DOMRect, minDurationSecs: number): boolean {
-  if (r.width < MIN_W || r.height < MIN_H) return false;
+function eligible(v: HTMLMediaElement, r: DOMRect, minDurationSecs: number): boolean {
+  const isAudio = v.tagName === 'AUDIO';
+  if (isAudio) {
+    if (!v.controls || r.width < MIN_AUDIO_W || r.height < MIN_AUDIO_H) return false;
+  } else {
+    if (r.width < MIN_W || r.height < MIN_H) return false;
+  }
   if (
     minDurationSecs > 0 &&
     !isYouTubeAdShowing(v) &&
@@ -72,8 +81,8 @@ function eligible(v: HTMLVideoElement, r: DOMRect, minDurationSecs: number): boo
     return false;
   }
   // Small muted autoplay loops without controls are decorative/ads.
-  if (v.muted && v.autoplay && v.loop && !v.controls && (r.width < 400 || r.height < 225)) return false;
-  // A video the page hides (display, visibility or opacity) but keeps in its layout, like the
+  if (!isAudio && v.muted && v.autoplay && v.loop && !v.controls && (r.width < 400 || r.height < 225)) return false;
+  // A media element the page hides (display, visibility or opacity) but keeps in its layout, like the
   // players Telegram Web keeps behind its chat (#66). Browsers without checkVisibility skip this.
   const visible = (v as { checkVisibility?: (o: object) => boolean }).checkVisibility;
   if (visible && !visible.call(v, { opacityProperty: true, visibilityProperty: true })) return false;
@@ -96,7 +105,7 @@ function composedClosest(el: Element, selector: string): Element | null {
  * belongs to: the first single-post link of its <article>, so the app reads that post and not the
  * page. Undefined when the page itself is the post, or the video isn't inside a post.
  */
-function postUrlOf(v: HTMLVideoElement, pageUrl: string): string | undefined {
+function postUrlOf(v: HTMLMediaElement, pageUrl: string): string | undefined {
   if (postUrl(pageUrl, pageUrl)) return undefined;
   // A grid tile that links to its post (Instagram Explore, profile grids).
   const tile = postUrl((composedClosest(v, 'a[href]') as HTMLAnchorElement | null)?.href, pageUrl);
@@ -132,7 +141,7 @@ function postUrlOf(v: HTMLVideoElement, pageUrl: string): string | undefined {
  * own text): the one closest to the video. Without a card, the nearest container with exactly
  * one id, and not past one that holds another video.
  */
-function linkedinCardPost(v: HTMLVideoElement): string | undefined {
+function linkedinCardPost(v: HTMLMediaElement): string | undefined {
   const keyed = (scope: Element) =>
     [...scope.querySelectorAll('[componentkey*="Urn("]')]
       .map((el) => ({ el, path: linkedinCommentaryPath(el.getAttribute('componentkey')) }))
@@ -164,7 +173,7 @@ function inside(r: DOMRect, x: number, y: number, pad = 0): boolean {
   return x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad;
 }
 
-function videoIdentity(v: HTMLVideoElement): string | undefined {
+function videoIdentity(v: HTMLMediaElement): string | undefined {
   const page = location.href;
   const post = postUrlOf(v, page) ?? postUrl(page, page);
   if (post) return `post:${post}`;
@@ -178,14 +187,14 @@ export class VideoButton {
   private controls!: HTMLDivElement;
   private pill!: HTMLButtonElement;
   private menu!: HTMLDivElement;
-  private videos = new Set<HTMLVideoElement>();
-  /** Videos currently intersecting the viewport (only these are hit-tested). */
-  private visible = new Set<HTMLVideoElement>();
+  private videos = new Set<HTMLMediaElement>();
+  /** Media elements currently intersecting the viewport (only these are hit-tested). */
+  private visible = new Set<HTMLMediaElement>();
   private io: IntersectionObserver | null = null;
-  private current: HTMLVideoElement | null = null;
+  private current: HTMLMediaElement | null = null;
   private currentIdentity: string | undefined;
   private readonly dismissedVideos = new Set<string>();
-  private readonly dismissedPlayers = new WeakSet<HTMLVideoElement>();
+  private readonly dismissedPlayers = new WeakSet<HTMLMediaElement>();
   private readonly fullscreen = new FullscreenState(() => {
     if (this.fullscreen.active) this.hide(true);
   });
@@ -199,14 +208,25 @@ export class VideoButton {
   private menuSession = 0;
   private contextOnly = false;
   private enabled = false;
+  private excluded = false;
   private compact = false;
   private minDurationSecs = 0;
   private videoSites: string[] = [];
   private observer: MutationObserver | null = null;
   private cache = new Map<string, { at: number; res: Promise<VideoOptionsResult | undefined> }>();
   private scanQueued = false;
-  /** The video under the last right-click (for the context menu's "Download with Prism"). */
-  private contextVideo: { v: HTMLVideoElement; at: number } | null = null;
+  /** The media element under the last right-click (for the context menu's "Download with Prism Plus"). */
+  private contextVideo: { v: HTMLMediaElement; at: number } | null = null;
+
+  constructor() {
+    // Always track right-clicked `<video>`/`<audio>` so context menu works even when hover button is disabled.
+    document.addEventListener('contextmenu', this.onContextMenu, true);
+  }
+
+  setExcluded(excluded: boolean): void {
+    this.excluded = excluded;
+    if (excluded) this.hide(true);
+  }
 
   setVideoSites(sites: string[]): void {
     this.videoSites = sites;
@@ -236,7 +256,7 @@ export class VideoButton {
   private start(): void {
     this.io = new IntersectionObserver((entries) => {
       for (const e of entries) {
-        const v = e.target as HTMLVideoElement;
+        const v = e.target as HTMLMediaElement;
         if (e.isIntersecting) this.visible.add(v);
         else this.visible.delete(v);
       }
@@ -245,7 +265,10 @@ export class VideoButton {
     this.observer = new MutationObserver((records) => {
       for (const r of records) {
         for (const n of r.addedNodes) {
-          if (n.nodeType === 1 && ((n as Element).tagName === 'VIDEO' || (n as Element).firstElementChild)) {
+          if (
+            n.nodeType === 1 &&
+            ((n as Element).tagName === 'VIDEO' || (n as Element).tagName === 'AUDIO' || (n as Element).firstElementChild)
+          ) {
             this.queueScan();
             return;
           }
@@ -259,7 +282,6 @@ export class VideoButton {
     this.fullscreen.start();
     document.addEventListener('pointerdown', this.onDocDown, true);
     document.addEventListener('keydown', this.onKey, true);
-    document.addEventListener('contextmenu', this.onContextMenu, true);
     // SPA navigation (YouTube fires yt-navigate-finish; others: history/navigation API).
     document.addEventListener('yt-navigate-finish', this.onNavigate);
     window.addEventListener('popstate', this.onNavigate);
@@ -279,7 +301,6 @@ export class VideoButton {
     this.fullscreen.stop();
     document.removeEventListener('pointerdown', this.onDocDown, true);
     document.removeEventListener('keydown', this.onKey, true);
-    document.removeEventListener('contextmenu', this.onContextMenu, true);
     document.removeEventListener('yt-navigate-finish', this.onNavigate);
     window.removeEventListener('popstate', this.onNavigate);
     const nav = (window as unknown as { navigation?: EventTarget }).navigation;
@@ -300,7 +321,7 @@ export class VideoButton {
   }
 
   private scan(root: ParentNode): void {
-    walkShadowElements<HTMLVideoElement>(root, 'video').forEach((v) => {
+    walkShadowElements<HTMLMediaElement>(root, 'video, audio[controls]').forEach((v) => {
       if (this.videos.has(v)) return;
       this.videos.add(v);
       this.io?.observe(v);
@@ -419,7 +440,7 @@ export class VideoButton {
     if (!this.enabled || this.fullscreen.active || this.menuOpen || this.overUi) return;
     const x = this.lastX;
     const y = this.lastY;
-    let found: HTMLVideoElement | null = null;
+    let found: HTMLMediaElement | null = null;
     let identity: string | undefined;
     // Prefer the current video while the pointer is still on it.
     const ordered = this.current ? [this.current, ...this.visible] : this.visible;
@@ -445,11 +466,11 @@ export class VideoButton {
     }
   }
 
-  private isDismissed(v: HTMLVideoElement, key: string | undefined): boolean {
+  private isDismissed(v: HTMLMediaElement, key: string | undefined): boolean {
     return key ? this.dismissedVideos.has(key) : this.dismissedPlayers.has(v);
   }
 
-  private show(v: HTMLVideoElement, identity: string | undefined): void {
+  private show(v: HTMLMediaElement, identity: string | undefined): void {
     this.ensureHost();
     this.current = v;
     this.currentIdentity = identity;
@@ -527,25 +548,35 @@ export class VideoButton {
     this.queueScan();
   };
 
-  // Remember the right-clicked video: the element itself, or (players put overlays and
-  // controls on top) the visible video under the pointer.
+  // Remember the right-clicked media element: the element itself, or (players put overlays and
+  // controls on top) the visible `<video>`/`<audio>` under the pointer.
   private onContextMenu = (e: MouseEvent): void => {
-    if (!e.isTrusted) return;
-    const own = e.composedPath().find((n): n is HTMLVideoElement => n instanceof HTMLVideoElement);
-    const under = [...this.visible].find((v) => v.isConnected && targetOf(v) && inside(targetOf(v)!.getBoundingClientRect(), e.clientX, e.clientY));
+    if (!e.isTrusted || this.excluded) return;
+    const own = e.composedPath().find((n): n is HTMLMediaElement => n instanceof HTMLMediaElement);
+    const candidates = this.visible.size
+      ? [...this.visible]
+      : walkShadowElements<HTMLMediaElement>(document, 'video, audio[controls]');
+    const under = candidates.find(
+      (v) => v.isConnected && targetOf(v) && inside(targetOf(v)!.getBoundingClientRect(), e.clientX, e.clientY),
+    );
     const v = own ?? under;
     this.contextVideo = v ? { v, at: Date.now() } : null;
   };
 
-  /** Opens the Prism menu over the right-clicked video; false when there is none (any more). */
+  /** Opens the Prism Plus menu over the right-clicked media; works even if floating hover button is turned off. */
   openForContextMenu(): boolean {
     const c = this.contextVideo;
     this.contextVideo = null;
-    if (!this.enabled || !c || Date.now() - c.at > 60_000 || !c.v.isConnected || !targetOf(c.v)) return false;
+    if (this.excluded || !c || Date.now() - c.at > 60_000 || !c.v.isConnected || !targetOf(c.v)) return false;
     if (this.fullscreen.active) return false;
     this.hide(true);
     const identity = videoIdentity(c.v);
-    this.contextOnly = this.isDismissed(c.v, identity);
+    this.contextOnly = !this.enabled || this.isDismissed(c.v, identity);
+    // Ensure Escape and outside-click close the menu when hover button isn't actively enabled.
+    if (!this.enabled) {
+      document.addEventListener('pointerdown', this.onDocDown, true);
+      document.addEventListener('keydown', this.onKey, true);
+    }
     this.show(c.v, identity);
     if (!this.current) return false;
     void this.toggleMenu();
@@ -602,10 +633,13 @@ export class VideoButton {
     return res;
   }
 
-  /** Called when background `warmYouTubeProbe` resolves with exact `yt-dlp` formats & sizes. */
+  /** Called when background `warmSiteVideoProbe` resolves with exact `yt-dlp` formats & sizes on ANY video site. */
   onOptionsReady(probedUrl: string): void {
     const probedId = youtubeVideoId(probedUrl);
-    if (!probedId || youtubeVideoId(location.href) !== probedId) return;
+    const matchesPage = probedId
+      ? youtubeVideoId(location.href) === probedId
+      : pageOf(probedUrl) === pageOf(location.href);
+    if (!matchesPage) return;
     this.cache.clear();
     if (!this.menuOpen || !this.current) return;
     const session = this.menuSession;
@@ -618,8 +652,15 @@ export class VideoButton {
   }
 
   private closeMenu(): void {
-    if (this.contextOnly) this.hide(true);
-    else this.resetMenu();
+    if (this.contextOnly) {
+      this.hide(true);
+      if (!this.enabled) {
+        document.removeEventListener('pointerdown', this.onDocDown, true);
+        document.removeEventListener('keydown', this.onKey, true);
+      }
+    } else {
+      this.resetMenu();
+    }
   }
 
   private resetMenu(): void {
@@ -669,7 +710,7 @@ export class VideoButton {
   }
 
   private renderMenu(title: string, key: string, res: VideoOptionsResult | undefined): void {
-    const head = `<div class="head">${prismMark(16)}<span class="t">${esc(res?.title || title)}</span><span class="src">${res?.source === 'probe' ? 'Prism' : t('detected')}</span></div>`;
+    const head = `<div class="head">${prismMark(16)}<span class="t">${esc(res?.title || title)}</span><span class="src">${res?.source === 'probe' ? 'Prism Plus' : t('detected')}</span></div>`;
     if (!res) {
       this.menu.innerHTML = `${head}<div class="note">${t('overlayRestarting')}</div>`;
       return;
@@ -695,16 +736,18 @@ export class VideoButton {
         const ic = g === 'audio' ? icons.audio(18) : g === 'stream' ? icons.stream(18) : icons.film(18);
         const detail = formatOptionDetail(o);
         const drmBadge = o.drm ? `<span class="tag drm" title="${esc(o.drmReason ?? 'DRM protected')}">DRM</span>` : '';
+        const disabledAttr = o.drm ? ` disabled title="${esc(o.drmReason ?? 'Protected by DRM — cannot be downloaded')}"` : '';
         rendered.push(o);
-        html += `<button class="item" role="menuitem"><span class="ic">${ic}</span><span class="tx"><span class="l-row"><span class="l">${esc(o.label)}</span>${drmBadge}</span>${detail ? `<span class="d">${esc(detail)}</span>` : ''}</span><span class="go">${icons.download(16)}</span></button>`;
+        html += `<button class="item" role="menuitem"${disabledAttr}><span class="ic">${ic}</span><span class="tx"><span class="l-row"><span class="l">${esc(o.label)}</span>${drmBadge}</span>${detail ? `<span class="d">${esc(detail)}</span>` : ''}</span><span class="go">${icons.download(16)}</span></button>`;
       }
     }
     this.menu.innerHTML = html;
     this.menu.querySelectorAll<HTMLButtonElement>('.item').forEach((btn, idx) => {
       const opt = rendered[idx];
+      if (!opt || opt.drm) return;
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (!e.isTrusted || !opt) return;
+        if (!e.isTrusted) return;
         void this.choose(opt, res.title || title, key, opt.formatId ? res.pageUrl : undefined);
       });
     });

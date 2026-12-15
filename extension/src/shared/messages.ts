@@ -6,6 +6,17 @@ import type { StoredState } from './settings';
 
 export type ConnectionState = 'unknown' | 'connected' | 'app_down' | 'host_missing' | 'error';
 
+export interface MseCaptureStatus {
+  available: boolean;
+  recording: boolean;
+  bytes: number;
+  videoBytes: number;
+  audioBytes: number;
+  chunks: number;
+  mimes: string[];
+  hasInit: boolean;
+}
+
 export interface ConnectionInfo {
   state: ConnectionState;
   appVersion?: string;
@@ -80,7 +91,14 @@ export type InternalMessage =
   | { kind: 'rescanTab'; tabId: number }
   | { kind: 'hideGroup'; tabId: number; groupId: string }
   | { kind: 'unhideGroup'; tabId: number; groupId: string }
-  | { kind: 'unhideAllGroups'; tabId: number };
+  | { kind: 'unhideAllGroups'; tabId: number }
+  | { kind: 'mseControl'; tabId: number; action: 'start' | 'stop' | 'save' | 'clear' | 'status'; title?: string }
+  | {
+      kind: 'downloadGroupsBulk';
+      tabId: number;
+      tabUrl?: string;
+      items: Array<{ group: MediaGroup; option: MediaOption }>;
+    };
 
 export interface PopupState {
   connection: ConnectionInfo;
@@ -98,6 +116,10 @@ export interface PopupGroupsState {
   siteExcluded: boolean;
   extensiveDetection: boolean;
   compactPopup: boolean;
+  /** True while background `probeVideo` / YouTube format inspection is still in flight. */
+  probing?: boolean;
+  /** Live MSE buffer recorder state on this tab (when MediaSource buffers are active). */
+  mseCapture?: MseCaptureStatus;
   state: StoredState;
   connection: ConnectionInfo;
   appVersion?: string;

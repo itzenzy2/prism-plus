@@ -22,7 +22,10 @@ const request = vi.fn(async (_msg: { type: string; cookies?: string }, _opts?: u
 }));
 let media: MediaItem[] = [];
 let detected: DetectedMedia[] = [];
-const settings = { videoSites: ['youtube.com', 'instagram.com', 'facebook.com'], excludedSites: ['bank.example'] };
+const settings: { videoSites: string[]; excludedSites: string[]; filenameTemplate?: string } = {
+  videoSites: ['youtube.com', 'instagram.com', 'facebook.com'],
+  excludedSites: ['bank.example'],
+};
 vi.mock('../src/background/native', () => ({ native: { request: (msg: { type: string }, opts?: unknown) => request(msg, opts) } }));
 vi.mock('../src/background/state', () => ({
   getState: async () => ({ settings }),
@@ -32,12 +35,14 @@ const upsertProbedSiteDetection = vi.fn(async (..._args: unknown[]) => {});
 vi.mock('../src/background/sniffer', () => ({
   getTabMedia: async () => media,
   getTabDetected: async () => detected,
+  getTabEmbedUrls: () => [],
   refreshTabYouTube: async () => {},
   setTabYouTubeProbedFormats: vi.fn(async () => {}),
   upsertProbedSiteDetection,
 }));
 
-const { clearYouTubeProbeCache, videoOptions } = await import('../src/background/video');
+const { clearYouTubeProbeCache, downloadGroupOption, videoOptions } = await import('../src/background/video');
+const { groupDetections } = await import('../src/shared/moss');
 const { cookieHeaderFor } = await import('../src/background/context');
 
 const dash = (url: string, pageUrl: string): MediaItem => ({ key: url, url, kind: 'dash', streamKind: 'dash', name: 'master.mpd', frameUrl: pageUrl, ts: 0 } as MediaItem);
@@ -208,5 +213,129 @@ video/1080.m3u8
     expect(res.options).toHaveLength(2);
     expect(upsertProbedSiteDetection).toHaveBeenCalledTimes(1);
     expect(upsertProbedSiteDetection.mock.calls[0]?.[1]).toBe('https://vimeo.com/987654321');
+  });
+
+  it('forwards audioOnly for DASH/direct audio extraction, isLive for live HLS, paired audioUrl, and custom filenameTemplate', async () => {
+    settings.filenameTemplate = '{title} [{quality}].{ext}';
+    const [dashGroup] = groupDetections([
+      {
+        id: 'dash-1',
+        tabId: 1,
+        url: 'https://cdn.example.com/stream.mpd',
+        kind: 'dash',
+        origin: 'network',
+        pageUrl: 'https://example.com/watch',
+        pageTitle: 'Concert',
+        host: 'example.com',
+        title: 'Concert',
+        dash: {
+          mpdUrl: 'https://cdn.example.com/stream.mpd',
+          video: [{ id: 'v1', type: 'video', height: 1080, bandwidth: 4_000_000, baseUrl: 'https://cdn.example.com/v.m4s' }],
+          audio: [{ id: 'a1', type: 'audio', bandwidth: 128_000, lang: 'en', baseUrl: 'https://cdn.example.com/a.m4s' }],
+          text: [],
+          isLive: false,
+        },
+        supported: true,
+        discoveredAt: 1,
+        lastSeenAt: 1,
+      },
+    ]);
+    const audioOpt = dashGroup!.options.find((o) => o.role === 'audio')!;
+    await downloadGroupOption(1, 'https://example.com/watch', audioOpt, dashGroup!);
+    expect(request).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        type: 'video',
+        audioOnly: true,
+        filename: 'Concert [audio].m4a',
+        streams: [expect.objectContaining({ kind: 'dash', role: 'audio' })],
+      }),
+      expect.anything(),
+    );
+
+    const [liveGroup] = groupDetections([
+      {
+        id: 'hls-live',
+        tabId: 1,
+        url: 'https://cdn.example.com/live/master.m3u8',
+        kind: 'hls',
+        origin: 'network',
+        pageUrl: 'https://example.com/live',
+        pageTitle: 'Live Show',
+        host: 'example.com',
+        title: 'Live Show',
+        isLive: true,
+        hls: {
+          masterUrl: 'https://cdn.example.com/live/master.m3u8',
+          variants: [{ url: 'https://cdn.example.com/live/1080.m3u8', height: 1080, bandwidth: 5_000_000 }],
+          audio: [],
+          subtitles: [],
+          isLive: true,
+        },
+        supported: true,
+        discoveredAt: 1,
+        lastSeenAt: 1,
+      },
+    ]);
+    await downloadGroupOption(1, 'https://example.com/live', liveGroup!.options[0]!, liveGroup!);
+    expect(request).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        type: 'video',
+        isLive: true,
+        filename: 'Live Show [1080p].mp4',
+        streams: [expect.objectContaining({ kind: 'hls', isLive: true })],
+      }),
+      expect.anything(),
+    );
+
+    const [pairedGroup] = groupDetections([
+      {
+        id: 'p-v',
+        tabId: 1,
+        url: 'https://cdn.example.com/video.mp4',
+        kind: 'direct',
+        origin: 'network',
+        pageUrl: 'https://example.com/clip',
+        pageTitle: 'Paired Clip',
+        host: 'example.com',
+        title: 'Paired Clip',
+        height: 1080,
+        duration: 60,
+        hasAudio: false,
+        size: 10_000_000,
+        supported: true,
+        discoveredAt: 1,
+        lastSeenAt: 1,
+      },
+      {
+        id: 'p-a',
+        tabId: 1,
+        url: 'https://cdn.example.com/audio.m4a',
+        kind: 'audio',
+        origin: 'network',
+        pageUrl: 'https://example.com/clip',
+        pageTitle: 'Paired Clip',
+        host: 'example.com',
+        title: 'Paired Clip',
+        duration: 60,
+        hasAudio: true,
+        size: 1_000_000,
+        supported: true,
+        discoveredAt: 1,
+        lastSeenAt: 1,
+      },
+    ]);
+    await downloadGroupOption(1, 'https://example.com/clip', pairedGroup!.options[0]!, pairedGroup!);
+    expect(request).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        type: 'video',
+        filename: 'Paired Clip [1080p].mp4',
+        streams: [
+          expect.objectContaining({ url: 'https://cdn.example.com/video.mp4', audioUrl: 'https://cdn.example.com/audio.m4a' }),
+          expect.objectContaining({ url: 'https://cdn.example.com/audio.m4a', role: 'audio' }),
+        ],
+      }),
+      expect.anything(),
+    );
+    delete settings.filenameTemplate;
   });
 });

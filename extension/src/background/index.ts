@@ -5,7 +5,7 @@
 import { IS_FIREFOX, api } from '../shared/api';
 import type { NativeError } from '../shared/correlator';
 import { streamRowCount, visibleMedia } from '../shared/media';
-import type { ActionResult, InternalMessage, PopupGroupsState, PopupState } from '../shared/messages';
+import type { ActionResult, InternalMessage, MseCaptureStatus, PopupGroupsState, PopupState } from '../shared/messages';
 import { type PageEvent, type PageMeta, isYouTubeUrl, youtubeVideoId } from '../shared/moss';
 import { PROTOCOL_VERSION } from '../shared/protocol';
 import { isExcluded, isVideoSite } from '../shared/rules';
@@ -25,19 +25,23 @@ import {
   getTabEmbedUrls,
   getTabGroups,
   getTabMedia,
+  getTabMseStatus,
   getTabPageMeta,
   handlePageEvent,
   handlePageMeta,
   initSniffer,
   onTabMediaChanged,
   refreshTabYouTube,
+  setHiddenIdsProvider,
   visibleBadgeCount,
 } from './sniffer';
 import { applyAppSettings, getConnection, getState, markConnected, markFailure, onConnectionChange, updateState } from './state';
 import {
   downloadGroupOption,
+  downloadGroupsBulk,
   downloadMedia,
   downloadPageWithPrism,
+  isTabProbing,
   sendVideo,
   videoOptions,
   warmSiteVideoProbe,
@@ -78,6 +82,32 @@ async function setHiddenGroups(tabId: number, ids: string[]): Promise<void> {
 
 const HOOK_KINDS = new Set(['media', 'manifest', 'fetch', 'xhr', 'mse', 'embed']);
 
+function sanitizePoster(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  if (/^https?:/i.test(raw)) return raw.slice(0, 30_000);
+  if (/^data:image\/(?:jpeg|webp|png);base64,/i.test(raw) && raw.length <= 65_536) return raw;
+  return undefined;
+}
+
+function sanitizeMseStatus(raw: unknown): MseCaptureStatus | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const s = raw as Record<string, unknown>;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
+  const mimes = Array.isArray(s.mimes)
+    ? s.mimes.filter((x): x is string => typeof x === 'string').map((x) => x.slice(0, 120)).slice(0, 6)
+    : [];
+  return {
+    available: Boolean(s.available),
+    recording: Boolean(s.recording),
+    bytes: num(s.bytes),
+    videoBytes: num(s.videoBytes),
+    audioBytes: num(s.audioBytes),
+    chunks: num(s.chunks),
+    mimes,
+    hasInit: Boolean(s.hasInit),
+  };
+}
+
 function sanitizePageEvent(raw: unknown): PageEvent | null {
   if (!raw || typeof raw !== 'object') return null;
   const e = raw as Record<string, unknown>;
@@ -86,6 +116,7 @@ function sanitizePageEvent(raw: unknown): PageEvent | null {
   if (url && !/^(https?:|blob:)/i.test(url)) return null;
   const num = (v: unknown): number | undefined =>
     typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+  const mseStatus = sanitizeMseStatus(e.mseStatus);
   return {
     kind: e.kind as PageEvent['kind'],
     url,
@@ -95,13 +126,14 @@ function sanitizePageEvent(raw: unknown): PageEvent | null {
     width: num(e.width),
     height: num(e.height),
     duration: num(e.duration),
-    poster: typeof e.poster === 'string' ? e.poster.slice(0, 30_000) : undefined,
+    poster: sanitizePoster(e.poster),
     mime: typeof e.mime === 'string' ? e.mime.slice(0, 200) : undefined,
     isBlob: Boolean(e.isBlob),
     muted: Boolean(e.muted),
     loop: Boolean(e.loop),
     autoplay: Boolean(e.autoplay),
     frameUrl: typeof e.frameUrl === 'string' ? e.frameUrl.slice(0, 30_000) : undefined,
+    ...(mseStatus ? { mseStatus } : {}),
   };
 }
 
@@ -131,6 +163,7 @@ onConnectionChange(reflectConnection);
 
 initRequestTracking();
 initSniffer();
+setHiddenIdsProvider((id) => hiddenTabs.get(id) ?? []);
 // An open popup follows the page: streams arriving while it's open, a navigation clearing the list.
 onTabMediaChanged((tabId) => {
   api.runtime.sendMessage({ kind: 'mediaChanged', tabId }).catch(() => {});
@@ -293,7 +326,12 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
         if (isYouTubeUrl(tab.url) && youtubeVideoId(tab.url)) {
           // Warm Prism's `state.video_probes` in the background so clicking any quality opens VideoWindow instantly.
           void warmYouTubeProbe(tab.url, tab);
-          await refreshTabYouTube(tabId, tab.url, true);
+          // Non-blocking: give MAIN-world movie_player read a crisp 220ms budget so popup opens instantly
+          // and live-updates via `mediaChanged` if the player is still booting.
+          await Promise.race([
+            refreshTabYouTube(tabId, tab.url, true),
+            new Promise<void>((r) => setTimeout(r, 220)),
+          ]);
         } else if (isVideoSite(tab.url, state.settings.videoSites)) {
           // Lazily warm `probeVideo` on ANY configured video site (Vimeo, TikTok, Twitch, X, Reddit, etc.)
           // so the popup catches every site & format the floating video button catches.
@@ -310,6 +348,8 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
       const pageTitle = pageMeta?.title || tab?.title || '';
       const siteExcluded = isExcluded([tabUrl], state.settings.excludedSites);
       const connection = getConnection();
+      const probing = tabId >= 0 ? isTabProbing(tabId, tabUrl) : false;
+      const mseCapture = tabId >= 0 ? getTabMseStatus(tabId) : undefined;
       if (tabId >= 0) {
         setTabCount(tabId, groups.length ? visibleBadgeCount(groups, hiddenIds) : streamRowCount(await getTabMedia(tabId)));
       }
@@ -322,6 +362,8 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
         siteExcluded,
         extensiveDetection: Boolean(state.extensiveDetection),
         compactPopup: Boolean(state.compactPopup),
+        probing,
+        ...(mseCapture ? { mseCapture } : {}),
         state,
         connection,
         ...(connection.appVersion ?? state.appVersion ? { appVersion: connection.appVersion ?? state.appVersion } : {}),
@@ -335,6 +377,41 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
           : undefined);
       await downloadGroupOption(msg.tabId, msg.tabUrl, msg.option, msg.group, overrides);
       return { ok: true } satisfies ActionResult;
+    }
+    case 'downloadGroupsBulk': {
+      return downloadGroupsBulk(msg.tabId, msg.tabUrl, msg.items);
+    }
+    case 'mseControl': {
+      const tabId = await resolveTargetTabId(msg.tabId);
+      if (tabId < 0) return { ok: false, error: 'no active tab' } satisfies ActionResult;
+      const frames = await api.webNavigation?.getAllFrames?.({ tabId }).catch(() => undefined);
+      const frameIds = frames?.length ? frames.map((f) => f.frameId) : [undefined];
+      const replies = await Promise.allSettled(
+        frameIds.map((frameId) =>
+          (frameId !== undefined
+            ? api.tabs.sendMessage(tabId, { kind: 'mseControl', action: msg.action, title: msg.title }, { frameId })
+            : api.tabs.sendMessage(tabId, { kind: 'mseControl', action: msg.action, title: msg.title })
+          ).catch(() => undefined),
+        ),
+      );
+      let best: MseCaptureStatus | undefined;
+      for (const r of replies) {
+        if (r.status !== 'fulfilled') continue;
+        const status = sanitizeMseStatus((r.value as { status?: unknown } | undefined)?.status);
+        if (!status) continue;
+        if (
+          !best ||
+          (status.available && !best.available) ||
+          status.bytes > best.bytes ||
+          (status.recording && !best.recording)
+        ) {
+          best = status;
+        }
+      }
+      if (best) {
+        await handlePageEvent(tabId, { kind: 'mse', mime: best.mimes[0] || 'video/mp4', mseStatus: best });
+      }
+      return { ok: true, ...(best ? { mseCapture: best } : {}) };
     }
     case 'toggleSiteExcluded': {
       const host = msg.host.trim().toLowerCase().replace(/^\*\./, '');
@@ -379,13 +456,29 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
       const tabId = await resolveTargetTabId(msg.tabId);
       if (tabId < 0) return { ok: false, error: 'no active tab' } satisfies ActionResult;
       const [state, tab] = await Promise.all([getState(), tabInfo(tabId)]);
-      // Await the content script's DOM/Shadow-DOM/metadata scan so newly found media lands before popup refetches.
-      const scanReply = (await api.tabs
-        .sendMessage(tabId, { kind: 'rescanMedia' })
-        .catch(() => undefined)) as { events?: unknown[] } | undefined;
-      if (Array.isArray(scanReply?.events) && scanReply.events.length) {
-        const sanitized = scanReply.events.map(sanitizePageEvent).filter((e): e is PageEvent => Boolean(e));
-        await Promise.all(sanitized.map((ev) => handlePageEvent(tabId, ev, tab?.url)));
+      // Query ALL frames in parallel (avoids multi-frame `tabs.sendMessage` race where only the first frame wins).
+      const frames = await api.webNavigation?.getAllFrames?.({ tabId }).catch(() => undefined);
+      const frameIds = frames?.length ? frames.map((f) => f.frameId) : [undefined];
+      const replies = await Promise.allSettled(
+        frameIds.map((frameId) =>
+          (frameId !== undefined
+            ? api.tabs.sendMessage(tabId, { kind: 'rescanMedia', noEmit: true }, { frameId })
+            : api.tabs.sendMessage(tabId, { kind: 'rescanMedia', noEmit: true })
+          ).catch(() => undefined),
+        ),
+      );
+      const collected: PageEvent[] = [];
+      for (const r of replies) {
+        if (r.status !== 'fulfilled') continue;
+        const rawEvents = (r.value as { events?: unknown[] } | undefined)?.events;
+        if (!Array.isArray(rawEvents)) continue;
+        for (const raw of rawEvents) {
+          const ev = sanitizePageEvent(raw);
+          if (ev) collected.push(ev);
+        }
+      }
+      if (collected.length) {
+        await Promise.all(collected.map((ev) => handlePageEvent(tabId, ev, tab?.url)));
       }
       if (api.scripting?.executeScript) {
         await api.scripting

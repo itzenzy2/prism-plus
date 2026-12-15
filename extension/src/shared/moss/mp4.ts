@@ -310,24 +310,66 @@ export function parseMp4Tail(data: Uint8Array): Mp4Metadata | null {
   return null;
 }
 
-/** Extract WebM/Matroska duration if the Segment/Info/Duration element is present. */
+/** Read an unsigned big-endian integer of 1..8 bytes (EBML uint). */
+function readUintBE(data: Uint8Array, offset: number, len: number): number {
+  let v = 0;
+  for (let i = 0; i < len; i++) {
+    v = v * 256 + byteAt(data, offset + i);
+  }
+  return v;
+}
+
+/**
+ * Extract WebM/Matroska duration in seconds from Segment/Info.
+ * Handles both 4-byte Float32 (`0x84`) and 8-byte Float64 (`0x88`) EBML `Duration` (`0x4489`),
+ * scaled by `TimestampScale` (`0x2AD7B1`, Matroska default 1,000,000 ns = 1 ms).
+ */
 export function parseWebmDuration(data: Uint8Array): number | undefined {
-  // EBML IDs: Segment 0x18538067, Info 0x1549A966, Duration 0x4489 (float).
-  for (let i = 0; i + 4 < data.length; i++) {
-    if (data[i] === 0x18 && data[i + 1] === 0x53 && data[i + 2] === 0x80 && data[i + 3] === 0x67) {
+  // Default Matroska TimestampScale is 1,000,000 ns (1 tick = 1 ms).
+  let timestampScale = 1_000_000;
+  let rawDuration: number | undefined;
+  const limit = Math.min(data.length, 64 * 1024);
+
+  for (let i = 0; i + 4 < limit; i++) {
+    // TimestampScale (0x2AD7B1)
+    if (data[i] === 0x2a && data[i + 1] === 0xd7 && data[i + 2] === 0xb1) {
+      const sizeByte = byteAt(data, i + 3);
+      if ((sizeByte & 0x80) === 0x80) {
+        const len = sizeByte & 0x7f;
+        if (len >= 1 && len <= 8 && i + 4 + len <= limit) {
+          const scale = readUintBE(data, i + 4, len);
+          if (Number.isFinite(scale) && scale > 0 && scale <= 1e12) {
+            timestampScale = scale;
+          }
+        }
+      }
       continue;
     }
+    // Duration (0x4489): 4-byte Float32 (size 0x84) or 8-byte Float64 (size 0x88)
     if (data[i] === 0x44 && data[i + 1] === 0x89) {
       const sizeByte = byteAt(data, i + 2);
       if ((sizeByte & 0x80) === 0x80) {
+        const len = sizeByte & 0x7f;
         const valueStart = i + 3;
-        if (valueStart + 4 <= data.length) {
+        if (len === 4 && valueStart + 4 <= limit) {
           const view = new DataView(data.buffer, data.byteOffset + valueStart, 4);
           const value = view.getFloat32(0);
-          if (Number.isFinite(value) && value > 0 && value < 1e7) return value;
+          if (Number.isFinite(value) && value > 0) {
+            rawDuration = value;
+            break;
+          }
+        } else if (len === 8 && valueStart + 8 <= limit) {
+          const view = new DataView(data.buffer, data.byteOffset + valueStart, 8);
+          const value = view.getFloat64(0);
+          if (Number.isFinite(value) && value > 0) {
+            rawDuration = value;
+            break;
+          }
         }
       }
     }
   }
-  return undefined;
+  if (rawDuration === undefined) return undefined;
+  const seconds = (rawDuration * timestampScale) / 1e9;
+  return Number.isFinite(seconds) && seconds > 0 && seconds < 1e7 ? seconds : undefined;
 }

@@ -189,7 +189,8 @@ export function parseHlsMediaPlaylist(text: string, url: string): HlsMediaPlayli
   let encryption: HlsMediaPlaylist['encryption'] = 'none';
   let drmReason: string | undefined;
   let map: HlsMediaPlaylist['map'];
-  let lastRangeEnd = 0;
+  const lastRangeEndByUrl = new Map<string, number>();
+  let sawAesInGroup = false;
 
   for (const raw of lines) {
     const line = raw.trim();
@@ -236,11 +237,17 @@ export function parseHlsMediaPlaylist(text: string, url: string): HlsMediaPlayli
       const status = drmStatusFromKey(parseHlsAttributes(tagValue(line)));
       if (status.encryption === 'none') {
         currentKey = undefined;
+        sawAesInGroup = false;
       } else if (status.encryption === 'unsupported') {
-        encryption = 'unsupported';
-        drmReason = status.reason;
+        // Dual AES-128 + SAMPLE-AES playlists remain decryptable via AES-128.
+        if (!sawAesInGroup) {
+          encryption = 'unsupported';
+          drmReason = status.reason;
+        }
       } else if (status.key) {
-        encryption = encryption === 'unsupported' ? encryption : 'aes-128';
+        sawAesInGroup = true;
+        encryption = 'aes-128';
+        drmReason = undefined;
         currentKey = { ...status.key, uri: resolveUrl(status.key.uri, url) };
       }
       continue;
@@ -251,9 +258,9 @@ export function parseHlsMediaPlaylist(text: string, url: string): HlsMediaPlayli
     if (!segmentUrl) continue;
     let range: HlsSegment['range'];
     if (pendingRange) {
-      const start = pendingRange.offset ?? lastRangeEnd;
+      const start = pendingRange.offset ?? lastRangeEndByUrl.get(segmentUrl) ?? 0;
       range = { start, end: start + pendingRange.length - 1 };
-      lastRangeEnd = range.end + 1;
+      lastRangeEndByUrl.set(segmentUrl, range.end + 1);
     }
     segments.push({
       url: segmentUrl,
@@ -267,6 +274,7 @@ export function parseHlsMediaPlaylist(text: string, url: string): HlsMediaPlayli
     pendingDuration = undefined;
     pendingRange = undefined;
     pendingDiscontinuity = false;
+    sawAesInGroup = false;
   }
 
   return {
@@ -284,7 +292,7 @@ export function parseHlsMediaPlaylist(text: string, url: string): HlsMediaPlayli
 }
 
 export function parseHlsPlaylist(text: string, url: string): HlsParseResult {
-  const isMaster = /^#EXT-X-STREAM-INF:/m.test(text) || /^#EXT-X-MEDIA:/m.test(text);
+  const isMaster = /^\s*#EXT-X-STREAM-INF:/im.test(text) || /^\s*#EXT-X-MEDIA:/im.test(text);
   if (isMaster) return { type: 'master', info: parseHlsMaster(text, url) };
   return { type: 'media', playlist: parseHlsMediaPlaylist(text, url) };
 }

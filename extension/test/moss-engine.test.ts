@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { extractMediaUrlsFromText } from '../src/content/dom-scan';
+import { applyFilenameTemplate } from '../src/shared/settings';
 import {
   ALL_FILTER_TYPES,
   canonicalYouTubeUrl,
@@ -502,17 +504,39 @@ describe('MP4 & WebM binary metadata parsing', () => {
     expect(meta!.hasVideo).toBe(true);
   });
 
-  it('extracts WebM EBML float32 duration', () => {
-    const buf = new Uint8Array(16);
-    buf[0] = 0x18;
-    buf[1] = 0x53;
-    buf[2] = 0x80;
-    buf[3] = 0x67;
-    buf[4] = 0x44;
-    buf[5] = 0x89;
-    buf[6] = 0x84; // VINT size 4
-    new DataView(buf.buffer).setFloat32(7, 42.5);
-    expect(parseWebmDuration(buf)).toBeCloseTo(42.5);
+  it('extracts WebM EBML float32 and float64 durations with TimestampScale', () => {
+    // Default Matroska TimestampScale = 1_000_000 ns (1 ms per tick) => 42500 ticks = 42.5 s
+    const f32 = new Uint8Array(16);
+    f32[0] = 0x18;
+    f32[1] = 0x53;
+    f32[2] = 0x80;
+    f32[3] = 0x67;
+    f32[4] = 0x44;
+    f32[5] = 0x89;
+    f32[6] = 0x84; // VINT size 4 (float32)
+    new DataView(f32.buffer).setFloat32(7, 42_500);
+    expect(parseWebmDuration(f32)).toBeCloseTo(42.5);
+
+    // Explicit TimestampScale = 500_000 ns (0.5 ms) + Float64 duration = 200_000 ticks => 100 s
+    const f64 = new Uint8Array(32);
+    f64[0] = 0x1a;
+    f64[1] = 0x45;
+    f64[2] = 0xdf;
+    f64[3] = 0xa3;
+    // TimestampScale (0x2AD7B1), VINT size 3 (0x83), value 0x07A120 (500_000)
+    f64[4] = 0x2a;
+    f64[5] = 0xd7;
+    f64[6] = 0xb1;
+    f64[7] = 0x83;
+    f64[8] = 0x07;
+    f64[9] = 0xa1;
+    f64[10] = 0x20;
+    // Duration (0x4489), VINT size 8 (0x88), float64 200_000
+    f64[11] = 0x44;
+    f64[12] = 0x89;
+    f64[13] = 0x88;
+    new DataView(f64.buffer).setFloat64(14, 200_000);
+    expect(parseWebmDuration(f64)).toBeCloseTo(100);
   });
 });
 
@@ -998,5 +1022,125 @@ describe('Classification, dedupe, grouping, noise & filtering', () => {
       }),
     ]);
     expect(embedGroups).toHaveLength(2);
+  });
+
+  it('pairs split video-only and standalone audio MP4s, dedupes non-YT probed cards, and keeps probed cards visible when MP4 filter is off', () => {
+    const splitGroups = groupDetections([
+      media({
+        id: 'split-v',
+        url: 'https://cdn.example.com/media/clip-video-1080p.mp4',
+        pageUrl: 'https://example.com/post/1',
+        title: 'My Clip',
+        height: 1080,
+        duration: 120,
+        hasAudio: false,
+        size: 32_000_000,
+      }),
+      media({
+        id: 'split-a',
+        kind: 'audio',
+        url: 'https://cdn.example.com/media/clip-audio.m4a',
+        pageUrl: 'https://example.com/post/1',
+        title: 'My Clip',
+        duration: 120.4,
+        hasAudio: true,
+        size: 2_400_000,
+      }),
+    ]);
+    expect(splitGroups).toHaveLength(1);
+    expect(splitGroups[0]!.hasAudio).toBe(true);
+    expect(splitGroups[0]!.options[0]).toMatchObject({
+      role: 'video',
+      audioUrl: 'https://cdn.example.com/media/clip-audio.m4a',
+    });
+    expect(splitGroups[0]!.options.some((o) => o.role === 'audio' && o.url === 'https://cdn.example.com/media/clip-audio.m4a')).toBe(true);
+
+    // Non-YouTube probedFormats card suppresses redundant raw sniffed HLS on same page
+    const deduped = groupDetections([
+      media({
+        id: 'twitch-probed',
+        url: 'https://www.twitch.tv/videos/12345',
+        pageUrl: 'https://www.twitch.tv/videos/12345',
+        host: 'twitch.tv',
+        title: 'VOD Title',
+        probedFormats: [{ id: '1080p60', label: '1080p60', kind: 'video', height: 1080, fps: 60 }],
+      }),
+      media({
+        id: 'twitch-hls',
+        kind: 'hls',
+        url: 'https://usher.ttvnw.net/vod/12345.m3u8',
+        pageUrl: 'https://www.twitch.tv/videos/12345',
+        host: 'twitch.tv',
+        title: 'VOD Title',
+        hls: { masterUrl: 'https://usher.ttvnw.net/vod/12345.m3u8', variants: [], audio: [], subtitles: [] },
+      }),
+    ]);
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0]!.primary.id).toBe('twitch-probed');
+
+    // Unchecking `direct` (MP4) must NOT hide probed/YouTube cards
+    const filtered = filterGroups(deduped, '', {
+      types: ['hls', 'dash', 'audio', 'subtitles'],
+      minHeight: 0,
+      sort: 'newest',
+    });
+    expect(filtered).toHaveLength(1);
+  });
+
+  it('handles dual AES-128+SAMPLE-AES HLS, Representation-level DASH types, disguised PNG MPEG-TS magic, embedded JSON URLs, and smart filename templates', () => {
+    const dualHls = `#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-TARGETDURATION:4
+#EXT-X-KEY:METHOD=AES-128,URI="https://keys.example/k.bin"
+#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://fairplay"
+#EXTINF:4,
+seg0.ts
+#EXT-X-ENDLIST`;
+    const parsedDual = parseHlsMediaPlaylist(dualHls, 'https://cdn.example/dual/index.m3u8');
+    expect(parsedDual.encryption).toBe('aes-128');
+
+    const repOnlyMpd = `<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT30S">
+  <Period>
+    <AdaptationSet>
+      <Representation id="v1" mimeType="video/webm" bandwidth="1500000" width="1280" height="720" frameRate="60/1">
+        <BaseURL>v.webm</BaseURL>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet>
+      <Representation id="a1" mimeType="audio/webm" bandwidth="128000">
+        <BaseURL>a.webm</BaseURL>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    const dash = parseDashManifest(repOnlyMpd, 'https://cdn.example/live/manifest.mpd');
+    expect(dash.video).toHaveLength(1);
+    expect(dash.video[0]!.fps).toBe(60);
+    expect(dash.audio).toHaveLength(1);
+
+    // Disguised PNG header wrapping MPEG-TS 0x47 packets (3 sync packets)
+    const fakePngTs = new Uint8Array(16 + 188 * 3);
+    fakePngTs.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    fakePngTs[16] = 0x47;
+    fakePngTs[16 + 188] = 0x47;
+    fakePngTs[16 + 376] = 0x47;
+    expect(looksLikeMediaMagic(fakePngTs)).toBe('ts');
+    expect(looksLikeMediaMagic(new Uint8Array([0xff, 0xf1, 0x50, 0x80, 0, 0, 0, 0, 0, 0, 0, 0]))).toBe('mp3');
+
+    const jsonBlob = '{"playback":"https:\\/\\/cdn.example.com\\/v\\/master.m3u8?a=1\\u0026b=2","mp4":"https://cdn.example.com/clip.mp4"}';
+    expect(extractMediaUrlsFromText(jsonBlob, 'https://example.com')).toEqual([
+      'https://cdn.example.com/v/master.m3u8?a=1&b=2',
+      'https://cdn.example.com/clip.mp4',
+    ]);
+
+    expect(
+      applyFilenameTemplate('{host} - {title} [{quality}].{ext}', {
+        title: 'Demo: Part 1/2',
+        quality: '1080p',
+        host: 'vimeo.com',
+        ext: 'mp4',
+      }),
+    ).toBe('vimeo.com - Demo Part 1 2 [1080p].mp4');
   });
 });

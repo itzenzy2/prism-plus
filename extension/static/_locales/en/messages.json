@@ -1,12 +1,12 @@
 {
   "extensionName": {
-    "message": "Prism Download Manager"
+    "message": "Prism Plus"
   },
   "extensionDescription": {
-    "message": "Hand downloads, videos and links to the Prism download manager."
+    "message": "Hand downloads, videos and links to the Prism Plus download manager."
   },
   "extensionOptions": {
-    "message": "Prism — Extension options"
+    "message": "Prism Plus — Extension options"
   },
   "downloadManager": {
     "message": "Download manager"
@@ -24,13 +24,13 @@
     "message": "Browser integration isn’t installed"
   },
   "prismUnreachable": {
-    "message": "Prism isn’t reachable"
+    "message": "Prism Plus isn’t reachable"
   },
   "repairHint": {
-    "message": "Fix: open Prism › Settings › Browser integration and click Repair."
+    "message": "Fix: open Prism Plus › Settings › Browser integration and click Repair."
   },
   "startOrRepairHint": {
-    "message": "Start Prism, or open Prism › Settings › Browser integration › Repair. Downloads stay in the browser meanwhile."
+    "message": "Start Prism Plus, or open Prism Plus › Settings › Browser integration › Repair. Downloads stay in the browser meanwhile."
   },
   "details": {
     "message": "Details: $value1$",
@@ -41,7 +41,7 @@
     }
   },
   "startPrism": {
-    "message": "Start Prism"
+    "message": "Start Prism Plus"
   },
   "retry": {
     "message": "Retry"
@@ -56,7 +56,7 @@
     "message": "Paused — the browser downloads files itself"
   },
   "matchingOpenInPrism": {
-    "message": "Matching files open in Prism"
+    "message": "Matching files open in Prism Plus"
   },
   "pauseCapture": {
     "message": "Pause capture"
@@ -83,19 +83,19 @@
     "message": "All videos"
   },
   "openPrism": {
-    "message": "Open Prism"
+    "message": "Open Prism Plus"
   },
   "options": {
     "message": "Options"
   },
   "sentToPrism": {
-    "message": "Sent to Prism"
+    "message": "Sent to Prism Plus"
   },
   "sentOne": {
-    "message": "Sent 1 item to Prism"
+    "message": "Sent 1 item to Prism Plus"
   },
   "sentMany": {
-    "message": "Sent $value1$ items to Prism",
+    "message": "Sent $value1$ items to Prism Plus",
     "placeholders": {
       "value1": {
         "content": "$1"
@@ -109,19 +109,19 @@
     "message": "Something went wrong"
   },
   "extensionRestarting": {
-    "message": "Prism extension is restarting — try again"
+    "message": "Prism Plus extension is restarting — try again"
   },
   "browserIntegration": {
-    "message": "Prism browser integration"
+    "message": "Prism Plus browser integration"
   },
   "settingsFollowApp": {
-    "message": "Settings follow the Prism app."
+    "message": "Settings follow the Prism Plus app."
   },
   "syncFromPrism": {
-    "message": "Sync from Prism"
+    "message": "Sync from Prism Plus"
   },
   "captureHint": {
-    "message": "Hand matching browser downloads to Prism."
+    "message": "Hand matching browser downloads to Prism Plus."
   },
   "showVideoButton": {
     "message": "Show “Download” button on videos"
@@ -133,7 +133,7 @@
     "message": "Small button"
   },
   "smallButtonHint": {
-    "message": "Just a round Prism icon, to cover less of the video."
+    "message": "Just a round Prism Plus icon, to cover less of the video."
   },
   "bypassKey": {
     "message": "Bypass key"
@@ -196,7 +196,7 @@
     }
   },
   "videoSites": {
-    "message": "Sites resolved by Prism (quality picker)"
+    "message": "Sites resolved by Prism Plus (quality picker)"
   },
   "videoSitesHint": {
     "message": "On these sites the video button asks the app for available formats."
@@ -208,7 +208,7 @@
     "message": "Save"
   },
   "localOverridesApp": {
-    "message": "Settings follow the Prism app$value1$. Saving here overrides them locally.",
+    "message": "Settings follow the Prism Plus app$value1$. Saving here overrides them locally.",
     "placeholders": {
       "value1": {
         "content": "$1"
@@ -216,7 +216,7 @@
     }
   },
   "usingLocalSettings": {
-    "message": "Using local settings. “Sync from Prism” goes back to the app’s settings."
+    "message": "Using local settings. “Sync from Prism Plus” goes back to the app’s settings."
   },
   "saved": {
     "message": "Saved."
@@ -228,13 +228,13 @@
     "message": "Defaults restored — click Save to keep them."
   },
   "askingPrism": {
-    "message": "Asking Prism…"
+    "message": "Asking Prism Plus…"
   },
   "settingsSynced": {
-    "message": "Settings synced from Prism."
+    "message": "Settings synced from Prism Plus."
   },
   "syncFailed": {
-    "message": "Couldn’t reach Prism: $value1$. Is the app running?",
+    "message": "Couldn’t reach Prism Plus: $value1$. Is the app running?",
     "placeholders": {
       "value1": {
         "content": "$1"
@@ -245,28 +245,28 @@
     "message": "no answer"
   },
   "downloadWithPrism": {
-    "message": "Download with Prism"
+    "message": "Download with Prism Plus"
   },
   "downloadSelectionWithPrism": {
-    "message": "Download selection links with Prism"
+    "message": "Download selection links with Prism Plus"
   },
   "downloadAllLinksWithPrism": {
-    "message": "Download all links with Prism"
+    "message": "Download all links with Prism Plus"
   },
   "downloadAllImagesWithPrism": {
-    "message": "Download all images with Prism"
+    "message": "Download all images with Prism Plus"
   },
   "downloadAllVideosWithPrism": {
-    "message": "Download all videos with Prism"
+    "message": "Download all videos with Prism Plus"
   },
   "downloadThisVideo": {
-    "message": "Download this video with Prism"
+    "message": "Download this video with Prism Plus"
   },
   "hidePrismForVideo": {
-    "message": "Hide Prism for this video"
+    "message": "Hide Prism Plus for this video"
   },
   "hidePrismUntilReload": {
-    "message": "Hide Prism for this video until the page is reloaded"
+    "message": "Hide Prism Plus for this video until the page is reloaded"
   },
   "findingQualities": {
     "message": "Finding qualities…"
@@ -281,7 +281,7 @@
     "message": "Detected"
   },
   "overlayRestarting": {
-    "message": "Prism extension is restarting — try again in a moment."
+    "message": "Prism Plus extension is restarting — try again in a moment."
   },
   "thisVideo": {
     "message": "This video"
@@ -311,13 +311,13 @@
     "message": "Sending…"
   },
   "prismUnavailable": {
-    "message": "Prism unavailable"
+    "message": "Prism Plus unavailable"
   },
   "failed": {
     "message": "Failed"
   },
   "couldNotReachPrism": {
-    "message": "Could not reach Prism"
+    "message": "Could not reach Prism Plus"
   },
   "badgeUnreachable": {
     "message": "not reachable"
@@ -334,31 +334,31 @@
     }
   },
   "videoIntegrationMissing": {
-    "message": "Browser integration is not installed — open Prism › Settings › Browser integration."
+    "message": "Browser integration is not installed — open Prism Plus › Settings › Browser integration."
   },
   "videoPrismNotRunning": {
-    "message": "Prism isn't running — showing streams found on this page."
+    "message": "Prism Plus isn't running — showing streams found on this page."
   },
   "videoProbeTimeout": {
-    "message": "Prism took too long to read this page — showing streams found on this page."
+    "message": "Prism Plus took too long to read this page — showing streams found on this page."
   },
   "videoCookiesFailed": {
-    "message": "Prism couldn't read your browser's cookies (Settings › Video & streams › Cookies from browser) — showing streams found on this page."
+    "message": "Prism Plus couldn't read your browser's cookies (Settings › Video & streams › Cookies from browser) — showing streams found on this page."
   },
   "videoLoginRequired": {
     "message": "This video needs you to be signed in: sign in to the site in this browser and try again."
   },
   "videoFormatsFailed": {
-    "message": "Prism couldn't get this video's formats — showing streams found on this page (some may be video or audio only)."
+    "message": "Prism Plus couldn't get this video's formats — showing streams found on this page (some may be video or audio only)."
   },
   "videoSiteExcluded": {
-    "message": "Prism is off on this site (Never capture on these sites)."
+    "message": "Prism Plus is off on this site (Never capture on these sites)."
   },
   "videoNoFormats": {
-    "message": "Prism found no downloadable formats on this page."
+    "message": "Prism Plus found no downloadable formats on this page."
   },
   "videoDeclined": {
-    "message": "Prism declined the video"
+    "message": "Prism Plus declined the video"
   },
   "mediaGone": {
     "message": "media item is gone (page navigated?)"
@@ -389,5 +389,11 @@
   },
   "videoMinDurationSecsHint": {
     "message": "Shorter videos will not show the floating page button. 0 = no limit."
+  },
+  "filenameTemplate": {
+    "message": "Smart filename template"
+  },
+  "filenameTemplateHint": {
+    "message": "Customize names sent from the popup using tokens: {title}, {quality}, {host}, {date}, {ext}."
   }
 }
