@@ -187,8 +187,14 @@ input[type="number"] {
 }
 
 select {
-  padding: 7px 8px 7px 11px;
-  line-height: 18px;
+  padding: 0 28px 0 11px;
+  line-height: 32px;
+  background-image: var(--select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 12px 12px;
+  appearance: none;
+  -webkit-appearance: none;
   cursor: pointer;
 }
 

@@ -533,13 +533,19 @@ main {
   flex: 1;
   min-width: 0;
   height: 27px;
-  padding: 4px 6px 4px 8px;
+  padding: 0 24px 0 8px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--field-border);
   background-color: var(--field);
+  background-image: var(--select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 7px center;
+  background-size: 12px 12px;
+  appearance: none;
+  -webkit-appearance: none;
   color: var(--text);
   font-size: 12px;
-  line-height: 1.25;
+  line-height: 25px;
   cursor: pointer;
 }
 
@@ -858,14 +864,20 @@ main {
   flex: 1;
   min-width: 0;
   height: 30px;
-  padding: 6px 8px 6px 9px;
+  padding: 0 26px 0 10px;
   border-radius: var(--radius-xs);
   border: 1px solid var(--field-border);
   background-color: var(--field);
+  background-image: var(--select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 12px 12px;
+  appearance: none;
+  -webkit-appearance: none;
   color: var(--text);
   font-size: 12px;
   font-weight: 500;
-  line-height: 16px;
+  line-height: 28px;
   cursor: pointer;
   transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
 }
@@ -889,23 +901,24 @@ main {
   cursor: default;
 }
 
-.dl-btn {
+.controls-row .btn.dl-btn {
   flex: none;
   height: 30px;
   padding: 0 12px;
   font-size: 12.5px;
 }
 
-.more-btn {
+.controls-row .btn.more-btn {
   flex: none;
   width: 30px;
   height: 30px;
+  padding: 0;
   background: var(--surface-2);
   border-color: var(--border);
   color: var(--text-2);
 }
 
-.more-btn:hover:not(:disabled) {
+.controls-row .btn.more-btn:hover:not(:disabled) {
   background: var(--hover);
   border-color: var(--border-strong);
   color: var(--text);
@@ -1236,16 +1249,17 @@ html[data-compact="true"] .thumb {
 }
 
 html[data-compact="true"] .media .variant,
-html[data-compact="true"] .dl-btn,
-html[data-compact="true"] .more-btn {
+html[data-compact="true"] .controls-row .btn.dl-btn,
+html[data-compact="true"] .controls-row .btn.more-btn {
   height: 26px;
 }
 
 html[data-compact="true"] .media .variant {
-  padding: 4px 8px 4px 9px;
+  padding: 0 24px 0 9px;
+  line-height: 24px;
 }
 
-html[data-compact="true"] .more-btn {
+html[data-compact="true"] .controls-row .btn.more-btn {
   width: 26px;
 }
 
