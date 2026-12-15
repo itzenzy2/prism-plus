@@ -13,7 +13,7 @@ members = [
 exclude = ["vendor/drag", "vendor/librqbit"]
 
 [workspace.package]
-version = "1.4.3"
+version = "1.4.4"
 edition = "2024"
 license = "MIT"
 authors = ["Prism contributors"]
