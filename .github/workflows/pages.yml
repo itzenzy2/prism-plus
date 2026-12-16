@@ -1,19 +1,6 @@
 name: Website (GitHub Pages)
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "site/**"
-      - ".github/workflows/pages.yml"
-  # Refreshes the README badge data (site/release.json, downloads.json, tests.json): after CI and
-  # release builds finish, and when badge-refresh.yml sees the download badge is out of date.
-  # The schedule is only a fallback: GitHub runs it here every few hours, not every 15 minutes.
-  workflow_run:
-    workflows: ["CI", "Release builds"]
-    types: [completed]
-  schedule:
-    - cron: "8,23,38,53 * * * *"
   workflow_dispatch:
 
 permissions:
