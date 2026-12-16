@@ -416,8 +416,9 @@ pub(crate) fn build_track(
     // unencrypted.
     let map_keys_usable = map_keys.len() == media.segments.len();
     let seg_keys_usable = seg_keys.len() == media.segments.len();
+    type MapSection = (Url, Option<(u64, u64)>, Option<RawKey>);
     let mut key: Option<(Arc<Url>, Option<[u8; 16]>)> = None;
-    let mut map: Option<(Url, Option<(u64, u64)>, Option<RawKey>)> = None;
+    let mut map: Option<MapSection> = None;
     let mut prev_raw_key: Option<RawKey> = None;
     let mut last_end: HashMap<Url, u64> = HashMap::new();
     let mut segments = Vec::with_capacity(media.segments.len() + 1);

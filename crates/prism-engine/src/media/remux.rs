@@ -658,8 +658,10 @@ where
     let stop1 = stop.clone();
     let fifo_for_task = fifo_path.clone();
     let task1 = tokio::spawn(async move {
+        let mut open_opts = tokio::fs::OpenOptions::new();
+        open_opts.write(true);
         let mut f = tokio::select! {
-            r = tokio::fs::OpenOptions::new().write(true).open(&fifo_for_task) => r?,
+            r = open_opts.open(&fifo_for_task) => r?,
             _ = stop1.cancelled() => return Ok(()),
         };
         let r = feed_segment_range(
